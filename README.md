@@ -18,6 +18,15 @@ python3 -m http.server 8769 --directory demo   # then open http://localhost:8769
 
 `demo/style.json` shows per-zoom settings, such as raising the vertical exaggeration at low zooms.
 
+The demo page can also show seven real mountain areas: Seoraksan–Odaesan, Everest, the Matterhorn,
+Mount Fuji, Denali, Kilimanjaro and Torres del Paine (`demo/areas.json`). Fetch their Terrarium
+z12 tiles into `demo/dem/12/{x}/{y}.png` (about 50 MB, not in git), then run `demo/build.sh`. It
+passes one `--bbox` per area; `imhof build` takes any number of them.
+
+Elevation data: [Terrain Tiles](https://registry.opendata.aws/terrain-tiles/) on AWS Open Data,
+which combines SRTM, GMTED, ETOPO1 and national datasets. See their
+[attribution list](https://github.com/tilezen/joerd/blob/master/docs/attribution.md).
+
 `--dem synthetic` (the default) draws procedural mountains, so the demo needs no downloads. For real
 terrain, point imhof at a folder of Terrarium PNG tiles (`{z}/{x}/{y}.png`, as in the AWS
 `elevation-tiles-prod/terrarium` set):
@@ -120,8 +129,7 @@ This is an early version.
 - [ ] Repair rings that self-intersect after quantization
 - [ ] WASM build for building tiles in the browser
 - [ ] Landcover masks (shade only forest, or tint by class)
-- [x] Demo on real terrain (Seoraksan–Odaesan)
-- [ ] More demo areas
+- [x] Demo on real terrain: seven mountain areas worldwide
 
 ## License
 

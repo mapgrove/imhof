@@ -32,7 +32,7 @@ struct Build {
     /// Elevation source: `synthetic[:SEED]`, or `terrarium:DIR@ZOOM` for Terrarium PNG tiles.
     #[arg(long, default_value = "synthetic")]
     dem: String,
-    /// Area as minlon,minlat,maxlon,maxlat.
+    /// Area as minlon,minlat,maxlon,maxlat. Repeat for several areas.
     #[arg(
         long,
         value_delimiter = ',',
@@ -113,8 +113,9 @@ fn percentile(sorted: &[usize], p: f64) -> usize {
 }
 
 fn build(b: Build) -> Result<()> {
-    if b.bbox.len() != 4 || b.bbox[0] >= b.bbox[2] || b.bbox[1] >= b.bbox[3] {
-        bail!("--bbox needs minlon,minlat,maxlon,maxlat");
+    let areas: Vec<&[f64]> = b.bbox.chunks(4).collect();
+    if b.bbox.len() % 4 != 0 || areas.iter().any(|a| a[0] >= a[2] || a[1] >= a[3]) {
+        bail!("each --bbox needs minlon,minlat,maxlon,maxlat");
     }
     if b.minzoom > b.maxzoom || b.maxzoom > 18 {
         bail!("zooms must satisfy minzoom <= maxzoom <= 18");
@@ -133,9 +134,14 @@ fn build(b: Build) -> Result<()> {
     println!("zoom  tiles  empty   mean KB  mean gz KB  p95 gz KB  max gz KB  vertices/tile  time");
     let mut zoom_stats = Vec::new();
     for z in b.minzoom..=b.maxzoom {
-        let (x0, y0, x1, y1) = tile_range(&b.bbox, z);
-        let ids: Vec<TileId> = (y0..=y1)
-            .flat_map(|y| (x0..=x1).map(move |x| TileId { z, x, y }))
+        let ids: Vec<TileId> = areas
+            .iter()
+            .flat_map(|a| {
+                let (x0, y0, x1, y1) = tile_range(a, z);
+                (y0..=y1).flat_map(move |y| (x0..=x1).map(move |x| TileId { z, x, y }))
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
             .collect();
         let t0 = Instant::now();
         let results: Vec<_> = ids
@@ -197,7 +203,12 @@ fn build(b: Build) -> Result<()> {
         "tiles": ["{z}/{x}/{y}.mvt"],
         "minzoom": b.minzoom,
         "maxzoom": b.maxzoom,
-        "bounds": b.bbox,
+        "bounds": [
+            areas.iter().map(|a| a[0]).fold(f64::INFINITY, f64::min),
+            areas.iter().map(|a| a[1]).fold(f64::INFINITY, f64::min),
+            areas.iter().map(|a| a[2]).fold(f64::NEG_INFINITY, f64::max),
+            areas.iter().map(|a| a[3]).fold(f64::NEG_INFINITY, f64::max),
+        ],
         "vector_layers": [{ "id": layer, "fields": { "class": "String", "level": "Number" } }],
     });
     std::fs::write(

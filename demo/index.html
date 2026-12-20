@@ -24,6 +24,10 @@ th,td{text-align:right;padding:4px 6px;border-bottom:1px solid var(--rule)}
 th:first-child,td:first-child{text-align:left}
 tr.on td{background:#e3f0e3;font-weight:600}
 .note{font-size:13px;color:var(--mute)}
+.areas{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:14px}
+.areas button{font:inherit;font-size:13.5px;min-height:36px;padding:0 10px;border:1px solid var(--rule);border-radius:6px;background:#fff;color:var(--ink);cursor:pointer}
+.areas button[aria-pressed=true]{background:var(--acc);border-color:var(--acc);color:#fff}
+.areas button:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
 code{font-size:12.5px}
 </style>
 </head>
@@ -32,6 +36,9 @@ code{font-size:12.5px}
 <aside>
   <h1>imhof</h1>
   <p>Vector hillshade tiles. Every shade on the map is a polygon in an MVT tile, so the colours and strength below change without rebuilding anything.</p>
+
+  <h2 style="margin-top:0">Mountains</h2>
+  <div class="areas" id="areas"></div>
 
   <label for="preset">Style <span></span></label>
   <select id="preset">
@@ -77,7 +84,7 @@ const map = new maplibregl.Map({
   hash: true,
   style: {
     version: 8,
-    sources: { imhof: { type: 'vector', tiles: [base + 'tiles/{z}/{x}/{y}.mvt' + v], minzoom: meta.minzoom ?? 0, maxzoom: meta.maxzoom ?? 14 } },
+    sources: { imhof: { type: 'vector', attribution: 'Elevation: <a href="https://registry.opendata.aws/terrain-tiles/">Terrain Tiles</a>', tiles: [base + 'tiles/{z}/{x}/{y}.mvt' + v], minzoom: meta.minzoom ?? 0, maxzoom: meta.maxzoom ?? 14 } },
     layers: [
       { id: 'bg', type: 'background', paint: { 'background-color': PRESETS.flat.bg } },
       { id: 'shadow', type: 'fill', source: 'imhof', 'source-layer': 'hillshade', filter: ['==', ['get', 'class'], 'shadow'],
@@ -126,6 +133,21 @@ fetch(base + 'tiles/stats.json', { cache: 'no-store' }).then(r => r.json()).then
   drawStats();
 }).catch(() => { $('src').textContent = 'No tiles/stats.json yet: run imhof build -o demo/tiles first.'; });
 map.on('zoomend', drawStats);
+
+fetch(base + 'areas.json').then(r => r.json()).then(areas => {
+  const box = $('areas');
+  areas.forEach(a => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = a.name;
+    b.setAttribute('aria-pressed', 'false');
+    b.addEventListener('click', () => {
+      box.querySelectorAll('button').forEach(x => x.setAttribute('aria-pressed', String(x === b)));
+      map.flyTo({ center: a.center, zoom: a.zoom, speed: 2.5 });
+    });
+    box.append(b);
+  });
+});
 });
 }
 </script>
