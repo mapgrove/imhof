@@ -1,7 +1,7 @@
 //! # imhof
 //!
 //! Vector hillshade tiles from any DEM. Each tile holds a few shadow and highlight levels as
-//! polygons (`class` = `shadow` | `highlight`, `level` = 0 for the broadest), which a map style
+//! polygons in MVT or MLT (`class` = `shadow` | `highlight`, `level` = 0 for the broadest), which a map style
 //! fills with low opacity. The result is the flat, stepped terrain shading of many map apps,
 //! restyleable at any zoom.
 //!
@@ -18,6 +18,7 @@ pub mod contour;
 pub mod dem;
 pub mod geom;
 pub mod grid;
+pub mod mlt;
 pub mod mvt;
 pub mod shade;
 pub mod tile;
@@ -25,4 +26,6 @@ pub mod tile;
 pub use config::{Config, Encoding, Override, Style};
 pub use dem::{DemSource, Synthetic, TerrariumDir};
 pub use grid::Grid;
-pub use tile::{render_tile, TileId, TileOutput, TILE_PX};
+pub use tile::{
+    render_levels, render_tile, render_tile_as, Levels, TileFormat, TileId, TileOutput, TILE_PX,
+};

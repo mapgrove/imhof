@@ -6,6 +6,19 @@ All notable changes to imhof are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+- MLT (MapLibre Tile) output, written with the reference encoder `mlt-core` 0.29 in its MapLibre
+  GL JS profile. Same layer, features, ids and properties as the MVT output.
+- `imhof build --format mvt|mlt|mvt,mlt`. With both, each tile is built once and written in both
+  encodings side by side. `metadata.json` gains `encoding` and `formats`; `stats.json` rows gain
+  `format`.
+- Library: `render_levels` and `Levels::encode` to build a tile once and encode it in any
+  `TileFormat`, and `render_tile_as`.
+- Demo: an MVT/MLT switch and per-format tile sizes; the Pages build writes both formats.
+
+### Changed
+- The demo pages use MapLibre GL JS 5.24.2 (was 4.7.1), which reads MLT.
+
 ## [0.1.0] - 2026-12-20
 
 First release.

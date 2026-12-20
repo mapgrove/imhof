@@ -75,7 +75,11 @@ pub fn contour(grid: &Grid, threshold: f32) -> Vec<Ring> {
     let point = |key: u32| -> [f32; 2] {
         let cell = (key / 2) as usize;
         let (i, j) = ((cell % w2) as isize - 1, (cell / w2) as isize - 1);
-        let (i2, j2) = if key.is_multiple_of(2) { (i + 1, j) } else { (i, j + 1) };
+        let (i2, j2) = if key.is_multiple_of(2) {
+            (i + 1, j)
+        } else {
+            (i, j + 1)
+        };
         let f = match (value(i, j), value(i2, j2)) {
             (Some(a), Some(b)) if a != b => ((threshold - a) / (b - a)).clamp(0.0, 1.0),
             (Some(_), Some(_)) => 0.5,

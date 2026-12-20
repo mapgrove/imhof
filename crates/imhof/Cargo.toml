@@ -1,16 +1,19 @@
 [package]
 name = "imhof"
-description = "Vector hillshade tiles from any DEM: flat, stepped shadow and highlight polygons encoded as MVT."
+description = "Vector hillshade tiles from any DEM: flat, stepped shadow and highlight polygons encoded as MVT or MLT."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-keywords = ["hillshade", "terrain", "mvt", "vector-tiles", "cartography"]
+keywords = ["hillshade", "terrain", "mvt", "mlt", "cartography"]
 categories = ["science::geo", "graphics"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 png = "0.17"
+# The reference MapLibre Tile encoder. full-encoding brings the GL JS profile.
+mlt-core = { version = "0.29", default-features = false, features = ["full-encoding"] }
 
 [dev-dependencies]
 serde_json = "1"
+mlt-core = { version = "0.29", features = ["decoding"] }

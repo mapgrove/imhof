@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>imhof on a basemap</title>
-<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css">
+<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.24.2/dist/maplibre-gl.css">
 <style>
 :root{--ink:#14211a;--mute:#5a6b60;--rule:#d7e0d8;--acc:#2c6a4c}
 *{box-sizing:border-box;min-width:0}
@@ -74,7 +74,7 @@ button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid 
   <p class="note" style="margin-top:18px">Basemap © <a href="https://openfreemap.org">OpenFreeMap</a>, data © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors. Elevation: <a href="https://registry.opendata.aws/terrain-tiles/">Terrain Tiles</a>. The raster side loads Terrarium tiles straight from AWS; the vector side uses tiles from <code>demo/build.sh</code>.</p>
 </aside>
 
-<script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+<script src="https://unpkg.com/maplibre-gl@5.24.2/dist/maplibre-gl.js"></script>
 <script src="editor.js"></script>
 <script>
 {
@@ -89,7 +89,8 @@ const firstAbove = map => (map.getStyle().layers.find(l => l.type === 'symbol' |
 
 function addImhof(map) {
   const v = meta.built_at ? '?v=' + meta.built_at : '';
-  map.addSource('imhof', { type: 'vector', tiles: [base + 'tiles/{z}/{x}/{y}.mvt' + v],
+  const f = (meta.formats || []).includes('mlt') ? 'mlt' : 'mvt';
+  map.addSource('imhof', { type: 'vector', encoding: f, tiles: [base + `tiles/{z}/{x}/{y}.${f}` + v],
     minzoom: meta.minzoom ?? 0, maxzoom: meta.maxzoom ?? 14,
     attribution: 'Elevation: <a href="https://registry.opendata.aws/terrain-tiles/">Terrain Tiles</a>' });
   const before = firstAbove(map);

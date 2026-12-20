@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>imhof demo</title>
-<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css">
+<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.24.2/dist/maplibre-gl.css">
 <style>
 :root{--ink:#14211a;--mute:#5a6b60;--rule:#d7e0d8;--acc:#2c6a4c}
 *{box-sizing:border-box;min-width:0}
@@ -24,6 +24,13 @@ th,td{text-align:right;padding:4px 6px;border-bottom:1px solid var(--rule)}
 th:first-child,td:first-child{text-align:left}
 tr.on td{background:#e3f0e3;font-weight:600}
 .note{font-size:13px;color:var(--mute)}
+.seg{display:inline-flex;border:1px solid var(--rule);border-radius:6px;overflow:hidden}
+.seg label{display:flex;align-items:center;margin:0;padding:0 14px;min-height:36px;cursor:pointer;background:#fff;font-size:14px}
+.seg label+label{border-left:1px solid var(--rule)}
+.seg input{position:absolute;opacity:0;pointer-events:none}
+.seg input:checked+span{font-weight:600}
+.seg label:has(input:checked){background:var(--acc);color:#fff}
+.seg label:has(input:focus-visible){outline:2px solid var(--acc);outline-offset:-2px}
 .ed-row{display:grid;grid-template-columns:auto minmax(0,1fr);gap:10px;align-items:center;margin:8px 0}
 .ed-grid{display:grid;grid-template-columns:auto minmax(0,1fr) minmax(0,1fr);gap:6px 10px;align-items:center;margin:10px 0}
 .ed-h{font-size:12.5px;color:var(--mute)}
@@ -42,7 +49,7 @@ code{font-size:12.5px}
 <div id="map"></div>
 <aside>
   <h1>imhof</h1>
-  <p>Vector hillshade tiles. Every shade on the map is a polygon in an MVT tile, so colours and opacity change in the style, per level, without rebuilding anything. <a href="overlay.html">See it on a basemap, next to raster hillshade</a></p>
+  <p>Vector hillshade tiles. Every shade on the map is a polygon in an MVT or MLT tile, so colours and opacity change in the style, per level, without rebuilding anything. <a href="overlay.html">See it on a basemap, next to raster hillshade</a></p>
 
   <h2 style="margin-top:0">Mountains</h2>
   <div class="areas" id="areas"></div>
@@ -50,16 +57,20 @@ code{font-size:12.5px}
   <h2>Colour</h2>
   <div class="editor" id="editor"></div>
 
+  <h2>Tile format</h2>
+  <div class="seg" id="formats" role="radiogroup" aria-label="Tile format"></div>
+  <p class="note" id="fmtnote" style="margin:6px 0 0"></p>
+
   <h2>Show</h2>
   <div class="row"><input type="checkbox" id="bounds"><label for="bounds" style="margin:0">Tile boundaries</label></div>
   <div class="row"><input type="checkbox" id="outline"><label for="outline" style="margin:0">Level outlines</label></div>
 
   <h2>Tile size by zoom</h2>
-  <table id="stats"><thead><tr><th>z</th><th>tiles</th><th>mean gz</th><th>max gz</th><th>verts</th></tr></thead><tbody></tbody></table>
+  <table id="stats"><thead><tr><th>z</th><th>tiles</th><th>MVT gz</th><th>MLT gz</th><th>max gz</th><th>verts</th></tr></thead><tbody></tbody></table>
   <p class="note" id="src" style="margin-top:8px"></p>
 </aside>
 
-<script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+<script src="https://unpkg.com/maplibre-gl@5.24.2/dist/maplibre-gl.js"></script>
 <script src="editor.js"></script>
 <script>
 {
@@ -70,6 +81,12 @@ const kb = b => (b / 1024).toFixed(1) + ' KB';
 
 fetch(base + 'tiles/metadata.json', { cache: 'no-store' }).then(r => r.json()).catch(() => ({})).then(meta => {
 const v = meta.built_at ? '?v=' + meta.built_at : '';
+const formats = meta.formats || ['mvt'];
+// Show MLT when the build has it: it is what this page demonstrates next to MVT.
+let format = formats.includes('mlt') ? 'mlt' : formats[0];
+const imhofSource = f => ({ type: 'vector', encoding: f, tiles: [base + `tiles/{z}/{x}/{y}.${f}` + v],
+  minzoom: meta.minzoom ?? 0, maxzoom: meta.maxzoom ?? 14,
+  attribution: 'Elevation: <a href="https://registry.opendata.aws/terrain-tiles/">Terrain Tiles</a>' });
 const map = new maplibregl.Map({
   container: 'map',
   center: [128.47, 37.93],
@@ -77,7 +94,7 @@ const map = new maplibregl.Map({
   hash: true,
   style: {
     version: 8,
-    sources: { imhof: { type: 'vector', attribution: 'Elevation: <a href="https://registry.opendata.aws/terrain-tiles/">Terrain Tiles</a>', tiles: [base + 'tiles/{z}/{x}/{y}.mvt' + v], minzoom: meta.minzoom ?? 0, maxzoom: meta.maxzoom ?? 14 } },
+    sources: { imhof: imhofSource(format) },
     layers: [
       { id: 'bg', type: 'background', paint: { 'background-color': '#a6dc9e' } },
       { id: 'shadow', type: 'fill', source: 'imhof', 'source-layer': 'hillshade', filter: ['==', ['get', 'class'], 'shadow'],
@@ -94,6 +111,19 @@ map.addControl(new maplibregl.NavigationControl(), 'top-left');
 let levels = { shadow: 4, highlight: 2 };
 const editor = imhofEditor({ root: $('editor'), maps: [map], levels: () => levels,
   ids: { shadow: 'shadow', highlight: 'highlight', background: 'bg' } });
+// Switching format swaps the source and keeps every layer and paint property as it is.
+function setFormat(f) {
+  format = f;
+  const style = map.getStyle();
+  style.sources.imhof = imhofSource(f);
+  map.setStyle(style, { diff: false });
+  drawStats();
+}
+$('formats').innerHTML = formats.map(f => `<label><input type="radio" name="fmt" value="${f}" ${f === format ? 'checked' : ''}><span>${f.toUpperCase()}</span></label>`).join('');
+$('formats').addEventListener('change', e => setFormat(e.target.value));
+$('fmtnote').textContent = formats.length > 1
+  ? 'Same polygons in both. MLT is MapLibre Tile, read by MapLibre GL JS 5.12+ and MapLibre Native.'
+  : `This build has ${format.toUpperCase()} tiles only.`;
 map.on('load', () => {
   editor.apply();
   $('bounds').addEventListener('change', e => { map.showTileBoundaries = e.target.checked; });
@@ -102,9 +132,20 @@ map.on('load', () => {
 
 let zooms = [];
 function drawStats() {
-  const z = Math.min(zooms.length ? zooms[zooms.length - 1].zoom : 0, Math.floor(map.getZoom()));
-  $('stats').tBodies[0].innerHTML = zooms.map(s =>
-    `<tr class="${s.zoom === z ? 'on' : ''}"><td>${s.zoom}</td><td>${s.tiles}</td><td>${kb(s.mean_gzip_bytes)}</td><td>${kb(s.max_gzip_bytes)}</td><td>${s.mean_vertices}</td></tr>`).join('');
+  // stats.json has one row per zoom and format; older builds have no format field (MVT).
+  const byZoom = new Map();
+  for (const s of zooms) {
+    const row = byZoom.get(s.zoom) || {};
+    row[s.format || 'mvt'] = s;
+    byZoom.set(s.zoom, row);
+  }
+  const last = Math.max(0, ...byZoom.keys());
+  const z = Math.min(last, Math.floor(map.getZoom()));
+  const cell = s => (s ? kb(s.mean_gzip_bytes) : '–');
+  $('stats').tBodies[0].innerHTML = [...byZoom].map(([zoom, r]) => {
+    const cur = r[format] || r.mvt || r.mlt;
+    return `<tr class="${zoom === z ? 'on' : ''}"><td>${zoom}</td><td>${cur.tiles}</td><td>${cell(r.mvt)}</td><td>${cell(r.mlt)}</td><td>${kb(cur.max_gzip_bytes)}</td><td>${cur.mean_vertices}</td></tr>`;
+  }).join('');
 }
 fetch(base + 'tiles/stats.json', { cache: 'no-store' }).then(r => r.json()).then(s => {
   zooms = s.zooms;

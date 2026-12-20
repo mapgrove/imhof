@@ -3,7 +3,7 @@
 **[Live demo](https://mapgrove.github.io/imhof/)** · [On a basemap](https://mapgrove.github.io/imhof/overlay.html)
 
 **Vector hillshade tiles from any DEM.** imhof turns elevation data into a few flat shadow and highlight
-levels, stored as polygons in Mapbox Vector Tiles. A map style fills them with low opacity, giving the
+levels, stored as polygons in Mapbox Vector Tiles (MVT) or MapLibre Tiles (MLT). A map style fills them with low opacity, giving the
 stepped terrain shading of many map apps. Colours and strength can be changed in the style at any zoom,
 with no raster hillshade and no rebuild.
 
@@ -85,6 +85,30 @@ imhof build --dem terrarium:./dem@12 --bbox ... --minzoom 8 --maxzoom 14 -o tile
 
 Zooms below the DEM's zoom are averaged from it, zooms above are interpolated.
 
+## Output formats
+
+`--format` picks the tile encoding: `mvt` (the default), `mlt`, or `mvt,mlt` for both side by side in
+the same folder (`{z}/{x}/{y}.mvt` and `{z}/{x}/{y}.mlt`). Each tile is built once and then encoded in
+every format, so both hold exactly the same polygons, ids and properties.
+
+```bash
+imhof build --dem terrarium:./dem@12 --bbox ... --format mvt,mlt -o tiles
+```
+
+MLT ([MapLibre Tile](https://github.com/maplibre/maplibre-tile-spec)) is written with the reference
+Rust encoder, [`mlt-core`](https://crates.io/crates/mlt-core), in its MapLibre GL JS profile. MapLibre
+GL JS 5.12+ and MapLibre Native read it; tell the source with `encoding: 'mlt'`:
+
+```js
+map.addSource('imhof', { type: 'vector', encoding: 'mlt', tiles: ['https://…/{z}/{x}/{y}.mlt'] });
+```
+
+`metadata.json` points at the first format and lists all of them under `formats`.
+
+The demo's MLT tiles are checked against their MVT twins with the official decoders
+(`@maplibre/mlt` and `@mapbox/vector-tile`): all 7,693 tiles and 41,591 features match in ids,
+properties and every coordinate.
+
 ## What a tile holds
 
 One layer, `hillshade`, with one feature per level:
@@ -141,7 +165,7 @@ For each tile:
 4. Extract each threshold with marching squares, interpolating between pixels instead of polygonizing
    pixel edges.
 5. Drop small rings, simplify (Douglas–Peucker) and optionally smooth (Chaikin).
-6. Clip to the tile plus `buffer`, quantize to the MVT extent and encode.
+6. Clip to the tile plus `buffer`, quantize to the tile extent and encode as MVT, MLT or both.
 
 ## Configuration
 
@@ -169,23 +193,28 @@ For each tile:
 | `simplify` | 0.6 | Douglas–Peucker tolerance in pixels; more gives angular facets and smaller tiles |
 | `min_area` | 6 | rings below this many square pixels are dropped |
 | `smooth` | 0 | Chaikin passes; 0 keeps the faceted look |
-| `extent` | 1024 | MVT extent; 256 DEM pixels per tile need no more |
+| `extent` | 1024 | tile extent; 256 DEM pixels per tile need no more |
 | `buffer` | 4 | pixels of geometry kept beyond the tile edge |
 | `encoding` | `stacked` | or `bands` |
 
 ## Tile size
 
 `imhof build` prints the tile sizes for every zoom and writes them to `stats.json`. Use `--budget-kb`
-to list tiles above a gzipped size. For Seoraksan to Odaesan (z12 Terrarium DEM, `demo/style.json`):
+to list tiles above a gzipped size. For the seven demo areas (z12 Terrarium DEM, `demo/style.json`),
+in both formats:
 
-| zoom | tiles | mean gzip | max gzip | vertices per tile |
-|---:|---:|---:|---:|---:|
-| 8 | 2 | 2.7 KB | 3.7 KB | 1,294 |
-| 10 | 9 | 11.0 KB | 20.3 KB | 5,807 |
-| 11 | 19 | 16.3 KB | 20.8 KB | 8,646 |
-| 12 | 68 | 11.0 KB | 14.4 KB | 5,804 |
-| 13 | 243 | 6.7 KB | 8.7 KB | 3,476 |
-| 14 | 921 | 3.5 KB | 5.0 KB | 1,744 |
+| zoom | tiles | MVT mean gzip | MLT mean gzip | MVT max gzip | MLT max gzip | vertices per tile |
+|---:|---:|---:|---:|---:|---:|---:|
+| 8 | 12 | 3.5 KB | 3.2 KB | 8.8 KB | 8.3 KB | 1,760 |
+| 9 | 23 | 6.2 KB | 5.8 KB | 17.3 KB | 16.2 KB | 3,177 |
+| 10 | 53 | 9.1 KB | 8.5 KB | 20.3 KB | 18.9 KB | 4,878 |
+| 11 | 128 | 10.6 KB | 9.9 KB | 20.8 KB | 19.4 KB | 5,709 |
+| 12 | 430 | 6.7 KB | 6.2 KB | 14.8 KB | 13.8 KB | 3,536 |
+| 13 | 1,480 | 4.0 KB | 3.8 KB | 8.9 KB | 8.3 KB | 2,084 |
+| 14 | 5,567 | 2.2 KB | 2.1 KB | 5.3 KB | 5.0 KB | 1,086 |
+
+MLT comes out about 5–8% smaller after gzip. The layer holds few, large polygons, so MLT's column
+encodings have little to work with; the gain grows with layers of many small features.
 
 Tiles at and above the DEM's zoom get smaller, because the DEM has no finer detail to add. Tiles
 over sea or flat ground are left out.
@@ -200,15 +229,15 @@ These settings control tile size most:
 - Very steep terrain, such as Everest at z12, fills large areas with the darkest level. Lower
   `z_factor` or move the shadow thresholds for such areas with a zoom override.
 - Input is Terrarium PNG tiles or the synthetic source. GeoTIFF and Mapbox Terrain-RGB are not read yet.
-- Output is MVT only, written as a folder of `{z}/{x}/{y}.mvt` files.
+- Output is a folder of `{z}/{x}/{y}.mvt` or `.mlt` files; PMTiles is not written yet.
 - Rings are not repaired after quantization; at very high `simplify` a ring can self-intersect.
 
 ## Status and roadmap
 
 This is an early version.
 - [x] Core pipeline, MVT encoder, CLI, Terrarium and synthetic sources, MapLibre demo
+- [x] MLT (MapLibre Tile) output alongside MVT
 - [x] Demo on GitHub Pages, with a colour editor and a basemap comparison
-- [ ] MLT (MapLibre Tile) output alongside MVT
 - [ ] PMTiles output
 - [ ] Repair rings that self-intersect after quantization
 - [ ] WASM build for building tiles in the browser

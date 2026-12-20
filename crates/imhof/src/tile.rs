@@ -1,10 +1,11 @@
-//! One hillshade tile: DEM window → blur → shade → level polygons → MVT.
+//! One hillshade tile: DEM window → blur → shade → level polygons → MVT or MLT.
 
 use crate::config::{Config, Encoding, Style};
 use crate::contour::contour;
 use crate::dem::DemSource;
 use crate::geom::{clip, contains, signed_area, signed_area_i, simplify, smooth, Ring};
 use crate::grid::gaussian_blur;
+use crate::mlt::{self, LevelFeature};
 use crate::mvt::{encode_tile, LayerBuilder, Polygon, Value};
 use crate::shade::{hillshade, pixel_size_m};
 
@@ -29,6 +30,26 @@ impl TileId {
     }
 }
 
+/// The tile encoding to write.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TileFormat {
+    /// Mapbox Vector Tile 2.1 (`.mvt`, `application/vnd.mapbox-vector-tile`).
+    #[default]
+    Mvt,
+    /// MapLibre Tile (`.mlt`), read by MapLibre GL JS 5.12+ and MapLibre Native.
+    Mlt,
+}
+
+impl TileFormat {
+    /// The file extension, without the dot.
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Mvt => "mvt",
+            Self::Mlt => "mlt",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct TileOutput {
     pub bytes: Vec<u8>,
@@ -37,8 +58,83 @@ pub struct TileOutput {
     pub vertices: usize,
 }
 
-/// Builds the tile, or returns `None` when the source has no data or the tile would be empty.
+/// Builds the tile as MVT, or returns `None` when the source has no data or the tile would be empty.
 pub fn render_tile(dem: &dyn DemSource, id: TileId, config: &Config) -> Option<TileOutput> {
+    render_tile_as(dem, id, config, TileFormat::Mvt)
+}
+
+/// Builds the tile in `format`, or returns `None` when the source has no data or the tile would be
+/// empty.
+pub fn render_tile_as(
+    dem: &dyn DemSource,
+    id: TileId,
+    config: &Config,
+    format: TileFormat,
+) -> Option<TileOutput> {
+    render_levels(dem, id, config).map(|levels| levels.encode(format))
+}
+
+/// The level polygons of one tile, ready to encode in any [`TileFormat`]. Building them is the
+/// expensive part, so a tile wanted in several formats is built once.
+#[derive(Clone, Debug)]
+pub struct Levels {
+    id: TileId,
+    layer: String,
+    extent: u32,
+    /// (feature id, class, level, polygons), shadow levels first.
+    features: Vec<(u64, &'static str, u32, Vec<Polygon>)>,
+}
+
+impl Levels {
+    /// Encodes the tile.
+    ///
+    /// # Panics
+    /// If the MLT encoder rejects the layer, which would be a bug in imhof's geometry.
+    pub fn encode(&self, format: TileFormat) -> TileOutput {
+        let mut out = TileOutput {
+            features: self.features.len(),
+            ..TileOutput::default()
+        };
+        for (_, _, _, polygons) in &self.features {
+            for p in polygons {
+                out.rings += 1 + p.holes.len();
+                out.vertices += p.exterior.len() + p.holes.iter().map(Vec::len).sum::<usize>();
+            }
+        }
+        out.bytes = match format {
+            TileFormat::Mvt => {
+                let mut layer = LayerBuilder::new(&self.layer, self.extent);
+                for (fid, class, level, polygons) in &self.features {
+                    let props = [
+                        ("class", Value::String((*class).into())),
+                        ("level", Value::Uint(u64::from(*level))),
+                    ];
+                    layer.add(*fid, &props, polygons);
+                }
+                encode_tile(&[layer])
+            }
+            TileFormat::Mlt => {
+                let features: Vec<_> = self
+                    .features
+                    .iter()
+                    .map(|(fid, class, level, polygons)| LevelFeature {
+                        id: *fid,
+                        class,
+                        level: *level,
+                        polygons,
+                    })
+                    .collect();
+                mlt::encode_layer(&self.layer, self.extent, &features)
+                    .unwrap_or_else(|e| panic!("MLT encoding of {:?} failed: {e}", self.id))
+            }
+        };
+        out
+    }
+}
+
+/// Builds the level polygons of a tile, or returns `None` when the source has no data or the tile
+/// would be empty.
+pub fn render_levels(dem: &dyn DemSource, id: TileId, config: &Config) -> Option<Levels> {
     let s = config.style_for(id.z);
     let pad = s.buffer + (s.blur * 3.0).ceil() as u32 + 2;
     let elevation = dem.window(id, pad)?;
@@ -63,8 +159,7 @@ pub fn render_tile(dem: &dyn DemSource, id: TileId, config: &Config) -> Option<T
         .map(|&t| prepare(contour(&shade, t), &s, pad))
         .collect();
 
-    let mut layer = LayerBuilder::new(&s.layer, s.extent);
-    let mut out = TileOutput::default();
+    let mut features = Vec::new();
     for (class, levels, id_base) in [("shadow", &shadow, 1u64), ("highlight", &highlight, 101u64)] {
         for (k, rings) in levels.iter().enumerate() {
             let rings = match s.encoding {
@@ -85,23 +180,18 @@ pub fn render_tile(dem: &dyn DemSource, id: TileId, config: &Config) -> Option<T
             if polygons.is_empty() {
                 continue;
             }
-            out.features += 1;
-            for p in &polygons {
-                out.rings += 1 + p.holes.len();
-                out.vertices += p.exterior.len() + p.holes.iter().map(Vec::len).sum::<usize>();
-            }
-            let props = [
-                ("class", Value::String(class.into())),
-                ("level", Value::Uint(k as u64)),
-            ];
-            layer.add(id_base + k as u64, &props, &polygons);
+            features.push((id_base + k as u64, class, k as u32, polygons));
         }
     }
-    if layer.is_empty() {
+    if features.is_empty() {
         return None;
     }
-    out.bytes = encode_tile(&[layer]);
-    Some(out)
+    Some(Levels {
+        id,
+        layer: s.layer.clone(),
+        extent: s.extent,
+        features,
+    })
 }
 
 /// Cleans rings in window pixels and turns them into tile coordinates.
@@ -199,6 +289,47 @@ mod tests {
         .unwrap();
         assert!(t.features >= 4, "features: {}", t.features);
         assert!(t.bytes.len() > 100);
+    }
+
+    #[test]
+    fn mlt_tile_holds_the_same_features() {
+        let id = TileId {
+            z: 12,
+            x: 3502,
+            y: 1577,
+        };
+        let cfg = Config::default();
+        let mvt = render_tile_as(&Synthetic::new(7), id, &cfg, TileFormat::Mvt).unwrap();
+        let mlt = render_tile_as(&Synthetic::new(7), id, &cfg, TileFormat::Mlt).unwrap();
+        assert_eq!(
+            (mvt.features, mvt.rings, mvt.vertices),
+            (mlt.features, mlt.rings, mlt.vertices)
+        );
+
+        let layers = mlt_core::Parser::default()
+            .parse_layers(&mlt.bytes)
+            .unwrap();
+        let tile = layers
+            .into_iter()
+            .next()
+            .unwrap()
+            .into_tile(&mut mlt_core::Decoder::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(tile.name(), "hillshade");
+        assert_eq!(tile.features().len(), mlt.features);
+        let rings: usize = tile
+            .features()
+            .iter()
+            .map(|f| match f.geometry() {
+                mlt_core::geo_types::Geometry::Polygon(p) => 1 + p.interiors().len(),
+                mlt_core::geo_types::Geometry::MultiPolygon(m) => {
+                    m.0.iter().map(|p| 1 + p.interiors().len()).sum()
+                }
+                g => panic!("not a polygon: {g:?}"),
+            })
+            .sum();
+        assert_eq!(rings, mlt.rings);
     }
 
     #[test]

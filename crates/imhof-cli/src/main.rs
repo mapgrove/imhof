@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use flate2::{write::GzEncoder, Compression};
-use imhof::{render_tile, Config, DemSource, Synthetic, TerrariumDir, TileId};
+use imhof::{render_levels, Config, DemSource, Synthetic, TerrariumDir, TileFormat, TileId};
 use rayon::prelude::*;
 use serde_json::json;
 use std::io::Write;
@@ -12,7 +12,7 @@ use std::time::Instant;
 #[command(
     name = "imhof",
     version,
-    about = "Vector hillshade tiles (MVT) from any DEM"
+    about = "Vector hillshade tiles (MVT or MLT) from any DEM"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -21,7 +21,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Build a folder of {z}/{x}/{y}.mvt tiles for an area.
+    /// Build a folder of {z}/{x}/{y}.mvt or .mlt tiles for an area.
     Build(Build),
     /// Print the default style as JSON, to copy into a config file.
     Config,
@@ -50,10 +50,32 @@ struct Build {
     /// Output folder.
     #[arg(long, short)]
     out: PathBuf,
+    /// Tile encodings to write, side by side in the same folder: mvt, mlt, or mvt,mlt.
+    /// metadata.json points at the first.
+    #[arg(long, value_delimiter = ',', default_value = "mvt")]
+    format: Vec<Format>,
     /// Report tiles larger than this, in gzipped kilobytes.
     #[arg(long, default_value_t = 100.0)]
     budget_kb: f64,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum Format {
+    Mvt,
+    Mlt,
+}
+
+impl From<Format> for TileFormat {
+    fn from(f: Format) -> Self {
+        match f {
+            Format::Mvt => TileFormat::Mvt,
+            Format::Mlt => TileFormat::Mlt,
+        }
+    }
+}
+
+/// One encoded tile: its id, raw and gzipped size, and vertex count.
+type Made = (TileId, usize, usize, usize);
 
 fn main() -> Result<()> {
     match Cli::parse().cmd {
@@ -114,7 +136,7 @@ fn percentile(sorted: &[usize], p: f64) -> usize {
 
 fn build(b: Build) -> Result<()> {
     let areas: Vec<&[f64]> = b.bbox.chunks(4).collect();
-    if b.bbox.len() % 4 != 0 || areas.iter().any(|a| a[0] >= a[2] || a[1] >= a[3]) {
+    if !b.bbox.len().is_multiple_of(4) || areas.iter().any(|a| a[0] >= a[2] || a[1] >= a[3]) {
         bail!("each --bbox needs minlon,minlat,maxlon,maxlat");
     }
     if b.minzoom > b.maxzoom || b.maxzoom > 18 {
@@ -131,7 +153,14 @@ fn build(b: Build) -> Result<()> {
     let dem = source(&b.dem)?;
     prepare_out(&b.out, b.minzoom, b.maxzoom)?;
 
-    println!("zoom  tiles  empty   mean KB  mean gz KB  p95 gz KB  max gz KB  vertices/tile  time");
+    let mut formats: Vec<TileFormat> = Vec::new();
+    for f in &b.format {
+        if !formats.contains(&(*f).into()) {
+            formats.push((*f).into());
+        }
+    }
+
+    println!("zoom  format  tiles  empty   mean KB  mean gz KB  p95 gz KB  max gz KB  vertices/tile  time");
     let mut zoom_stats = Vec::new();
     for z in b.minzoom..=b.maxzoom {
         let ids: Vec<TileId> = areas
@@ -144,55 +173,70 @@ fn build(b: Build) -> Result<()> {
             .into_iter()
             .collect();
         let t0 = Instant::now();
-        let results: Vec<_> = ids
+        // Each tile is built once and encoded in every format.
+        let results: Vec<Option<Vec<Made>>> = ids
             .par_iter()
-            .map(|&id| -> Result<Option<(TileId, usize, usize, usize)>> {
-                let Some(t) = render_tile(dem.as_ref(), id, &config) else {
+            .map(|&id| -> Result<Option<Vec<Made>>> {
+                let Some(levels) = render_levels(dem.as_ref(), id, &config) else {
                     return Ok(None);
                 };
                 let dir = b.out.join(format!("{}/{}", id.z, id.x));
                 std::fs::create_dir_all(&dir)?;
-                std::fs::write(dir.join(format!("{}.mvt", id.y)), &t.bytes)?;
-                Ok(Some((id, t.bytes.len(), gzip_len(&t.bytes), t.vertices)))
+                let mut made = Vec::new();
+                for &format in &formats {
+                    let t = levels.encode(format);
+                    std::fs::write(
+                        dir.join(format!("{}.{}", id.y, format.extension())),
+                        &t.bytes,
+                    )?;
+                    made.push((id, t.bytes.len(), gzip_len(&t.bytes), t.vertices));
+                }
+                Ok(Some(made))
             })
             .collect::<Result<_>>()?;
-        let made: Vec<_> = results.into_iter().flatten().collect();
-        let mut gz: Vec<usize> = made.iter().map(|m| m.2).collect();
-        gz.sort_unstable();
-        let n = made.len().max(1) as f64;
-        let mean_raw = made.iter().map(|m| m.1).sum::<usize>() as f64 / n / 1024.0;
-        let mean_gz = gz.iter().sum::<usize>() as f64 / n / 1024.0;
-        let verts = made.iter().map(|m| m.3).sum::<usize>() as f64 / n;
-        let largest = made.iter().max_by_key(|m| m.2);
-        println!(
-            "{z:>4}  {:>5}  {:>5}  {mean_raw:>8.1}  {mean_gz:>10.1}  {:>9.1}  {:>9.1}  {verts:>13.0}  {:.1}s",
-            made.len(),
-            ids.len() - made.len(),
-            percentile(&gz, 0.95) as f64 / 1024.0,
-            percentile(&gz, 1.0) as f64 / 1024.0,
-            t0.elapsed().as_secs_f64()
-        );
-        let over: Vec<_> = made
-            .iter()
-            .filter(|m| m.2 as f64 / 1024.0 > b.budget_kb)
-            .collect();
-        if !over.is_empty() {
+        let secs = t0.elapsed().as_secs_f64();
+        let results: Vec<Vec<Made>> = results.into_iter().flatten().collect();
+        for (fi, &format) in formats.iter().enumerate() {
+            let made: Vec<Made> = results.iter().map(|r| r[fi]).collect();
+            let mut gz: Vec<usize> = made.iter().map(|m| m.2).collect();
+            gz.sort_unstable();
+            let n = made.len().max(1) as f64;
+            let mean_raw = made.iter().map(|m| m.1).sum::<usize>() as f64 / n / 1024.0;
+            let mean_gz = gz.iter().sum::<usize>() as f64 / n / 1024.0;
+            let verts = made.iter().map(|m| m.3).sum::<usize>() as f64 / n;
+            let largest = made.iter().max_by_key(|m| m.2);
             println!(
-                "      {} tiles over {} KB gzipped, e.g. {}/{}/{}",
-                over.len(),
-                b.budget_kb,
-                over[0].0.z,
-                over[0].0.x,
-                over[0].0.y
+                "{z:>4}  {:>6}  {:>5}  {:>5}  {mean_raw:>8.1}  {mean_gz:>10.1}  {:>9.1}  {:>9.1}  {verts:>13.0}  {}",
+                format.extension(),
+                made.len(),
+                ids.len() - made.len(),
+                percentile(&gz, 0.95) as f64 / 1024.0,
+                percentile(&gz, 1.0) as f64 / 1024.0,
+                if fi == 0 { format!("{secs:.1}s") } else { String::new() }
             );
+            let over: Vec<_> = made
+                .iter()
+                .filter(|m| m.2 as f64 / 1024.0 > b.budget_kb)
+                .collect();
+            if !over.is_empty() {
+                println!(
+                    "      {} {} tiles over {} KB gzipped, e.g. {}/{}/{}",
+                    over.len(),
+                    format.extension(),
+                    b.budget_kb,
+                    over[0].0.z,
+                    over[0].0.x,
+                    over[0].0.y
+                );
+            }
+            zoom_stats.push(json!({
+                "zoom": z, "format": format.extension(), "tiles": made.len(), "empty": ids.len() - made.len(),
+                "mean_bytes": (mean_raw * 1024.0).round(), "mean_gzip_bytes": (mean_gz * 1024.0).round(),
+                "p95_gzip_bytes": percentile(&gz, 0.95), "max_gzip_bytes": percentile(&gz, 1.0),
+                "largest": largest.map(|m| format!("{}/{}/{}", m.0.z, m.0.x, m.0.y)),
+                "mean_vertices": verts.round(),
+            }));
         }
-        zoom_stats.push(json!({
-            "zoom": z, "tiles": made.len(), "empty": ids.len() - made.len(),
-            "mean_bytes": (mean_raw * 1024.0).round(), "mean_gzip_bytes": (mean_gz * 1024.0).round(),
-            "p95_gzip_bytes": percentile(&gz, 0.95), "max_gzip_bytes": percentile(&gz, 1.0),
-            "largest": largest.map(|m| format!("{}/{}/{}", m.0.z, m.0.x, m.0.y)),
-            "mean_vertices": verts.round(),
-        }));
     }
 
     let layer = &config.style.layer;
@@ -200,7 +244,10 @@ fn build(b: Build) -> Result<()> {
         "tilejson": "3.0.0",
         "generator": format!("imhof {}", env!("CARGO_PKG_VERSION")),
         "built_at": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
-        "tiles": ["{z}/{x}/{y}.mvt"],
+        "tiles": [format!("{{z}}/{{x}}/{{y}}.{}", formats[0].extension())],
+        // MapLibre reads MLT when the source says `encoding: "mlt"`; MVT is its default.
+        "encoding": formats[0].extension(),
+        "formats": formats.iter().map(|f| f.extension()).collect::<Vec<_>>(),
         "minzoom": b.minzoom,
         "maxzoom": b.maxzoom,
         "bounds": [
