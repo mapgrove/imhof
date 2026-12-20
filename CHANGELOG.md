@@ -6,6 +6,8 @@ All notable changes to imhof are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-20
+
 ### Added
 - MLT (MapLibre Tile) output, written with the reference encoder `mlt-core` 0.29 in its MapLibre
   GL JS profile. Same layer, features, ids and properties as the MVT output.
@@ -38,5 +40,6 @@ First release.
 - Demo on GitHub Pages: seven mountain areas, a colour editor with presets and per-level colours, and
   a page comparing imhof on an OpenFreeMap basemap with raster hillshade.
 
-[Unreleased]: https://github.com/mapgrove/imhof/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/mapgrove/imhof/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/mapgrove/imhof/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/mapgrove/imhof/releases/tag/v0.1.0
