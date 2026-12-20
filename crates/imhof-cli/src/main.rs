@@ -193,6 +193,7 @@ fn build(b: Build) -> Result<()> {
     let metadata = json!({
         "tilejson": "3.0.0",
         "generator": format!("imhof {}", env!("CARGO_PKG_VERSION")),
+        "built_at": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
         "tiles": ["{z}/{x}/{y}.mvt"],
         "minzoom": b.minzoom,
         "maxzoom": b.maxzoom,

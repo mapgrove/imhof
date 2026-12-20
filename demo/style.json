@@ -1,0 +1,6 @@
+{
+  "zooms": {
+    "0-9": { "z_factor": 2.5, "simplify": 0.8, "min_area": 10 },
+    "10-11": { "z_factor": 1.6 }
+  }
+}

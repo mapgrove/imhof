@@ -16,6 +16,8 @@ cargo build --release
 python3 -m http.server 8769 --directory demo   # then open http://localhost:8769
 ```
 
+`demo/style.json` shows per-zoom settings, such as raising the vertical exaggeration at low zooms.
+
 `--dem synthetic` (the default) draws procedural mountains, so the demo needs no downloads. For real
 terrain, point imhof at a folder of Terrarium PNG tiles (`{z}/{x}/{y}.png`, as in the AWS
 `elevation-tiles-prod/terrarium` set):
@@ -90,14 +92,19 @@ For each tile:
 ## Tile size
 
 `imhof build` prints the tile sizes for every zoom and writes them to `stats.json`. Use `--budget-kb`
-to list tiles above a gzipped size. With the defaults, the synthetic demo area gives:
+to list tiles above a gzipped size. For Seoraksan to Odaesan (z12 Terrarium DEM, `demo/style.json`):
 
 | zoom | tiles | mean gzip | max gzip | vertices per tile |
 |---:|---:|---:|---:|---:|
-| 8 | 2 | 5.9 KB | 5.9 KB | 2,904 |
-| 10 | 9 | 6.9 KB | 7.1 KB | 3,565 |
-| 12 | 70 | 7.1 KB | 8.6 KB | 3,746 |
-| 13 | 260 | 7.1 KB | 10.5 KB | 3,786 |
+| 8 | 2 | 2.7 KB | 3.7 KB | 1,294 |
+| 10 | 9 | 11.0 KB | 20.3 KB | 5,807 |
+| 11 | 19 | 16.3 KB | 20.8 KB | 8,646 |
+| 12 | 68 | 11.0 KB | 14.4 KB | 5,804 |
+| 13 | 243 | 6.7 KB | 8.7 KB | 3,476 |
+| 14 | 921 | 3.5 KB | 5.0 KB | 1,744 |
+
+Tiles at and above the DEM's zoom get smaller, because the DEM has no finer detail to add. Tiles
+over sea or flat ground are left out.
 
 These settings control tile size most:
 - `simplify` and `min_area`: how many vertices and rings each tile keeps.
@@ -113,7 +120,8 @@ This is an early version.
 - [ ] Repair rings that self-intersect after quantization
 - [ ] WASM build for building tiles in the browser
 - [ ] Landcover masks (shade only forest, or tint by class)
-- [ ] Demo on real terrain
+- [x] Demo on real terrain (Seoraksan–Odaesan)
+- [ ] More demo areas
 
 ## License
 
