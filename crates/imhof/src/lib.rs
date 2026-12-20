@@ -20,6 +20,7 @@ pub mod geom;
 pub mod grid;
 pub mod mlt;
 pub mod mvt;
+pub mod pmtiles;
 pub mod shade;
 pub mod tile;
 

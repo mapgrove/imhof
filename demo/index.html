@@ -61,6 +61,15 @@ code{font-size:12.5px}
   <div class="seg" id="formats" role="radiogroup" aria-label="Tile format"></div>
   <p class="note" id="fmtnote" style="margin:6px 0 0"></p>
 
+  <div id="containerBox" hidden>
+    <h2>Tiles from</h2>
+    <div class="seg" id="containers" role="radiogroup" aria-label="Tile container">
+      <label><input type="radio" name="ctr" value="folder" checked><span>Folder</span></label>
+      <label><input type="radio" name="ctr" value="pmtiles"><span>PMTiles</span></label>
+    </div>
+    <p class="note" id="ctrnote" style="margin:6px 0 0"></p>
+  </div>
+
   <h2>Show</h2>
   <div class="row"><input type="checkbox" id="bounds"><label for="bounds" style="margin:0">Tile boundaries</label></div>
   <div class="row"><input type="checkbox" id="outline"><label for="outline" style="margin:0">Level outlines</label></div>
@@ -71,6 +80,7 @@ code{font-size:12.5px}
 </aside>
 
 <script src="https://unpkg.com/maplibre-gl@5.24.2/dist/maplibre-gl.js"></script>
+<script src="https://unpkg.com/pmtiles@4.5.0/dist/pmtiles.js"></script>
 <script src="editor.js"></script>
 <script>
 {
@@ -84,9 +94,15 @@ const v = meta.built_at ? '?v=' + meta.built_at : '';
 const formats = meta.formats || ['mvt'];
 // Show MLT when the build has it: it is what this page demonstrates next to MVT.
 let format = formats.includes('mlt') ? 'mlt' : formats[0];
-const imhofSource = f => ({ type: 'vector', encoding: f, tiles: [base + `tiles/{z}/{x}/{y}.${f}` + v],
-  minzoom: meta.minzoom ?? 0, maxzoom: meta.maxzoom ?? 14,
-  attribution: 'Elevation: <a href="https://registry.opendata.aws/terrain-tiles/">Terrain Tiles</a>' });
+// A PMTiles archive is one file, read with HTTP range requests through the pmtiles protocol.
+maplibregl.addProtocol('pmtiles', new pmtiles.Protocol().tile);
+let container = 'folder';
+const attribution = 'Elevation: <a href="https://registry.opendata.aws/terrain-tiles/">Terrain Tiles</a>';
+const archiveUrl = f => base + `tiles/hillshade-${f}.pmtiles`;
+const imhofSource = f => container === 'pmtiles'
+  ? { type: 'vector', encoding: f, url: 'pmtiles://' + archiveUrl(f) + v, attribution }
+  : { type: 'vector', encoding: f, tiles: [base + `tiles/{z}/{x}/{y}.${f}` + v],
+      minzoom: meta.minzoom ?? 0, maxzoom: meta.maxzoom ?? 14, attribution };
 const map = new maplibregl.Map({
   container: 'map',
   center: [128.47, 37.93],
@@ -121,6 +137,14 @@ function setFormat(f) {
 }
 $('formats').innerHTML = formats.map(f => `<label><input type="radio" name="fmt" value="${f}" ${f === format ? 'checked' : ''}><span>${f.toUpperCase()}</span></label>`).join('');
 $('formats').addEventListener('change', e => setFormat(e.target.value));
+$('containers').addEventListener('change', e => { container = e.target.value; setFormat(format); });
+// Offer PMTiles when the build has the archives.
+fetch(archiveUrl(format), { method: 'HEAD' }).then(r => {
+  if (!r.ok) return;
+  $('containerBox').hidden = false;
+  const mb = +r.headers.get('content-length') / 1e6;
+  $('ctrnote').textContent = `Folder: one file per tile. PMTiles: one ${mb ? mb.toFixed(0) + ' MB ' : ''}archive per format, read in byte ranges.`;
+}).catch(() => {});
 $('fmtnote').textContent = formats.length > 1
   ? 'Same polygons in both. MLT is MapLibre Tile, read by MapLibre GL JS 5.12+ and MapLibre Native.'
   : `This build has ${format.toUpperCase()} tiles only.`;

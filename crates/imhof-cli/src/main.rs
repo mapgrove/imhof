@@ -1,11 +1,11 @@
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
-use flate2::{write::GzEncoder, Compression};
+use imhof::pmtiles::{self, Archive, PmtilesWriter};
 use imhof::{render_levels, Config, DemSource, Synthetic, TerrariumDir, TileFormat, TileId};
 use rayon::prelude::*;
 use serde_json::json;
-use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Instant;
 
 #[derive(Parser)]
@@ -21,7 +21,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Build a folder of {z}/{x}/{y}.mvt or .mlt tiles for an area.
+    /// Build a folder of {z}/{x}/{y}.mvt or .mlt tiles, or one .pmtiles archive, for an area.
     Build(Build),
     /// Print the default style as JSON, to copy into a config file.
     Config,
@@ -47,7 +47,7 @@ struct Build {
     /// Style config (JSON). See `imhof config`.
     #[arg(long)]
     config: Option<PathBuf>,
-    /// Output folder.
+    /// Output folder, or a file ending in .pmtiles for one PMTiles archive.
     #[arg(long, short)]
     out: PathBuf,
     /// Tile encodings to write, side by side in the same folder: mvt, mlt, or mvt,mlt.
@@ -121,12 +121,6 @@ fn tile_range(bbox: &[f64], z: u8) -> (u32, u32, u32, u32) {
     (tx(bbox[0]), ty(bbox[3]), tx(bbox[2]), ty(bbox[1]))
 }
 
-fn gzip_len(bytes: &[u8]) -> usize {
-    let mut e = GzEncoder::new(Vec::new(), Compression::default());
-    e.write_all(bytes).unwrap();
-    e.finish().unwrap().len()
-}
-
 fn percentile(sorted: &[usize], p: f64) -> usize {
     if sorted.is_empty() {
         return 0;
@@ -151,7 +145,6 @@ fn build(b: Build) -> Result<()> {
     };
     config.validate().map_err(anyhow::Error::msg)?;
     let dem = source(&b.dem)?;
-    prepare_out(&b.out, b.minzoom, b.maxzoom)?;
 
     let mut formats: Vec<TileFormat> = Vec::new();
     for f in &b.format {
@@ -159,6 +152,18 @@ fn build(b: Build) -> Result<()> {
             formats.push((*f).into());
         }
     }
+    let writer = if b.out.extension().is_some_and(|e| e == "pmtiles") {
+        if formats.len() != 1 {
+            bail!("a .pmtiles archive holds one tile format: pass --format mvt or --format mlt");
+        }
+        if let Some(dir) = b.out.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)?;
+        }
+        Some(Mutex::new(PmtilesWriter::new(formats[0])))
+    } else {
+        prepare_out(&b.out, b.minzoom, b.maxzoom)?;
+        None
+    };
 
     println!("zoom  format  tiles  empty   mean KB  mean gz KB  p95 gz KB  max gz KB  vertices/tile  time");
     let mut zoom_stats = Vec::new();
@@ -180,16 +185,22 @@ fn build(b: Build) -> Result<()> {
                 let Some(levels) = render_levels(dem.as_ref(), id, &config) else {
                     return Ok(None);
                 };
-                let dir = b.out.join(format!("{}/{}", id.z, id.x));
-                std::fs::create_dir_all(&dir)?;
                 let mut made = Vec::new();
                 for &format in &formats {
                     let t = levels.encode(format);
-                    std::fs::write(
-                        dir.join(format!("{}.{}", id.y, format.extension())),
-                        &t.bytes,
-                    )?;
-                    made.push((id, t.bytes.len(), gzip_len(&t.bytes), t.vertices));
+                    let gz = pmtiles::gzip(&t.bytes);
+                    made.push((id, t.bytes.len(), gz.len(), t.vertices));
+                    match &writer {
+                        Some(w) => w.lock().expect("writer lock").add_gzipped(id, gz),
+                        None => {
+                            let dir = b.out.join(format!("{}/{}", id.z, id.x));
+                            std::fs::create_dir_all(&dir)?;
+                            std::fs::write(
+                                dir.join(format!("{}.{}", id.y, format.extension())),
+                                &t.bytes,
+                            )?;
+                        }
+                    }
                 }
                 Ok(Some(made))
             })
@@ -240,6 +251,53 @@ fn build(b: Build) -> Result<()> {
     }
 
     let layer = &config.style.layer;
+    let bounds = [
+        areas.iter().map(|a| a[0]).fold(f64::INFINITY, f64::min),
+        areas.iter().map(|a| a[1]).fold(f64::INFINITY, f64::min),
+        areas.iter().map(|a| a[2]).fold(f64::NEG_INFINITY, f64::max),
+        areas.iter().map(|a| a[3]).fold(f64::NEG_INFINITY, f64::max),
+    ];
+    let stats = json!({ "dem": b.dem, "config": config, "zooms": zoom_stats });
+
+    if let Some(writer) = writer {
+        let writer = writer.into_inner().expect("writer lock");
+        if writer.is_empty() {
+            bail!("no tiles to write: the areas have no relief in this DEM");
+        }
+        let metadata = json!({
+            "name": "imhof hillshade",
+            "description": "Vector hillshade: shadow and highlight levels as polygons",
+            "attribution": "Elevation: <a href=\"https://registry.opendata.aws/terrain-tiles/\">Terrain Tiles</a>",
+            "type": "overlay",
+            "generator": format!("imhof {}", env!("CARGO_PKG_VERSION")),
+            "vector_layers": [{ "id": layer, "minzoom": b.minzoom, "maxzoom": b.maxzoom,
+                                "fields": { "class": "String", "level": "Number" } }],
+        });
+        let file = std::fs::File::create(&b.out)
+            .with_context(|| format!("creating {}", b.out.display()))?;
+        let written = writer.finish(
+            std::io::BufWriter::new(file),
+            &Archive {
+                bounds,
+                center: [(bounds[0] + bounds[2]) / 2.0, (bounds[1] + bounds[3]) / 2.0],
+                center_zoom: b.minzoom,
+                metadata: metadata.to_string(),
+            },
+        )?;
+        let stats_path = b.out.with_extension("stats.json");
+        std::fs::write(&stats_path, serde_json::to_string_pretty(&stats)?)?;
+        println!(
+            "wrote {} ({:.1} MB, {} tiles, {} unique, {} leaf directories) and {}",
+            b.out.display(),
+            written.bytes as f64 / 1e6,
+            written.addressed_tiles,
+            written.tile_contents,
+            written.leaf_directories,
+            stats_path.display()
+        );
+        return Ok(());
+    }
+
     let metadata = json!({
         "tilejson": "3.0.0",
         "generator": format!("imhof {}", env!("CARGO_PKG_VERSION")),
@@ -250,19 +308,13 @@ fn build(b: Build) -> Result<()> {
         "formats": formats.iter().map(|f| f.extension()).collect::<Vec<_>>(),
         "minzoom": b.minzoom,
         "maxzoom": b.maxzoom,
-        "bounds": [
-            areas.iter().map(|a| a[0]).fold(f64::INFINITY, f64::min),
-            areas.iter().map(|a| a[1]).fold(f64::INFINITY, f64::min),
-            areas.iter().map(|a| a[2]).fold(f64::NEG_INFINITY, f64::max),
-            areas.iter().map(|a| a[3]).fold(f64::NEG_INFINITY, f64::max),
-        ],
+        "bounds": bounds,
         "vector_layers": [{ "id": layer, "fields": { "class": "String", "level": "Number" } }],
     });
     std::fs::write(
         b.out.join("metadata.json"),
         serde_json::to_string_pretty(&metadata)?,
     )?;
-    let stats = json!({ "dem": b.dem, "config": config, "zooms": zoom_stats });
     std::fs::write(
         b.out.join("stats.json"),
         serde_json::to_string_pretty(&stats)?,

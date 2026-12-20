@@ -40,7 +40,7 @@ cargo install --git https://github.com/mapgrove/imhof --tag v0.2.0 imhof-cli
 ```bash
 cargo build --release
 ./target/release/imhof build --bbox 128.2,37.6,128.75,38.25 --minzoom 8 --maxzoom 13 -o demo/tiles
-python3 -m http.server 8769 --directory demo   # then open http://localhost:8769
+python3 demo/serve.py 8769   # then open http://localhost:8769
 ```
 
 `demo/style.json` shows per-zoom settings, such as raising the vertical exaggeration at low zooms.
@@ -49,7 +49,8 @@ python3 -m http.server 8769 --directory demo   # then open http://localhost:8769
 
 The [live demo](https://mapgrove.github.io/imhof/) has two pages:
 - [`index.html`](https://mapgrove.github.io/imhof/): imhof tiles alone, with tile sizes per zoom,
-  tile boundaries and level outlines.
+  tile boundaries and level outlines. Switches between MVT and MLT, and between the tile folder and
+  the PMTiles archives.
 - [`overlay.html`](https://mapgrove.github.io/imhof/overlay.html): imhof under a basemap, next to raster
   hillshade.
 
@@ -104,6 +105,34 @@ map.addSource('imhof', { type: 'vector', encoding: 'mlt', tiles: ['https://…/{
 ```
 
 `metadata.json` points at the first format and lists all of them under `formats`.
+
+### PMTiles
+
+An output path ending in `.pmtiles` writes one [PMTiles v3](https://github.com/protomaps/PMTiles)
+archive instead of a folder: every tile in one file, which a map reads with HTTP range requests.
+An archive holds one format, so pass `--format mvt` or `--format mlt`.
+
+```bash
+imhof build --dem terrarium:./dem@12 --bbox ... --format mlt -o hillshade.pmtiles
+```
+
+Tiles are gzip-compressed and clustered in tile-id order; identical tiles are stored once, and leaf
+directories are added when the root directory would not fit in the first 16 KiB. The tile type is
+MVT (`0x01`) or MapLibre Vector Tile (`0x06`). The archive's metadata carries `vector_layers`,
+`attribution` and the imhof version; the size table goes to `hillshade.stats.json` next to it.
+
+In MapLibre, use the [pmtiles](https://www.npmjs.com/package/pmtiles) protocol, and say `encoding`
+for MLT:
+
+```js
+maplibregl.addProtocol('pmtiles', new pmtiles.Protocol().tile);
+map.addSource('imhof', { type: 'vector', url: 'pmtiles://https://…/hillshade.pmtiles', encoding: 'mlt' });
+```
+
+The demo's archives are read back with the official `pmtiles` library and match the folder build
+tile for tile, and a 32,018-tile archive with eight leaf directories reads back the same way. The
+server must answer range requests: GitHub Pages and most object stores do, and `demo/serve.py`
+does for local use (Python's `http.server` does not).
 
 The demo's MLT tiles are checked against their MVT twins with the official decoders
 (`@maplibre/mlt` and `@mapbox/vector-tile`): all 7,693 tiles and 41,591 features match in ids,
@@ -229,7 +258,7 @@ These settings control tile size most:
 - Very steep terrain, such as Everest at z12, fills large areas with the darkest level. Lower
   `z_factor` or move the shadow thresholds for such areas with a zoom override.
 - Input is Terrarium PNG tiles or the synthetic source. GeoTIFF and Mapbox Terrain-RGB are not read yet.
-- Output is a folder of `{z}/{x}/{y}.mvt` or `.mlt` files; PMTiles is not written yet.
+- A PMTiles archive is built in memory before it is written: about the size of the archive.
 - Rings are not repaired after quantization; at very high `simplify` a ring can self-intersect.
 
 ## Status and roadmap
@@ -237,8 +266,8 @@ These settings control tile size most:
 This is an early version.
 - [x] Core pipeline, MVT encoder, CLI, Terrarium and synthetic sources, MapLibre demo
 - [x] MLT (MapLibre Tile) output alongside MVT
+- [x] PMTiles archives
 - [x] Demo on GitHub Pages, with a colour editor and a basemap comparison
-- [ ] PMTiles output
 - [ ] Repair rings that self-intersect after quantization
 - [ ] WASM build for building tiles in the browser
 - [ ] Landcover masks (shade only forest, or tint by class)

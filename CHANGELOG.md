@@ -6,6 +6,13 @@ All notable changes to imhof are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+- PMTiles v3 output: `imhof build -o hillshade.pmtiles` writes one archive (MVT or MLT tiles,
+  gzip-compressed, clustered, deduplicated, with leaf directories when needed) and
+  `hillshade.stats.json` next to it. Library: `imhof::pmtiles::PmtilesWriter`.
+- Demo: PMTiles archives in both formats and a Folder/PMTiles switch; `demo/serve.py`, a local
+  server that answers range requests.
+
 ## [0.2.0] - 2026-12-20
 
 ### Added
