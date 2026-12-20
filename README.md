@@ -1,5 +1,7 @@
 # imhof
 
+**[Live demo](https://mapgrove.github.io/imhof/)** · [On a basemap](https://mapgrove.github.io/imhof/overlay.html)
+
 **Vector hillshade tiles from any DEM.** imhof turns elevation data into a few flat shadow and highlight
 levels, stored as polygons in Mapbox Vector Tiles. A map style fills them with low opacity, giving the
 stepped terrain shading of many map apps. Colours and strength can be changed in the style at any zoom,
@@ -19,8 +21,8 @@ python3 -m http.server 8769 --directory demo   # then open http://localhost:8769
 `demo/style.json` shows per-zoom settings, such as raising the vertical exaggeration at low zooms.
 
 The demo page can also show seven real mountain areas: Seoraksan–Odaesan, Everest, the Matterhorn,
-Mount Fuji, Denali, Kilimanjaro and Torres del Paine (`demo/areas.json`). Fetch their Terrarium
-z12 tiles into `demo/dem/12/{x}/{y}.png` (about 50 MB, not in git), then run `demo/build.sh`. It
+Mount Fuji, Denali, Kilimanjaro and Torres del Paine (`demo/areas.json`). Run `python3 demo/fetch_dem.py` to download their
+Terrarium z12 tiles into `demo/dem/` (about 50 MB, not in git), then `demo/build.sh`. It
 passes one `--bbox` per area; `imhof build` takes any number of them.
 
 `demo/overlay.html` shows the tiles in use. imhof's layers are slotted under the roads, water and

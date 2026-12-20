@@ -1,0 +1,57 @@
+name: Demo
+
+# Builds the demo tiles from the Terrain Tiles DEM and publishes demo/ to GitHub Pages.
+# Tiles and DEM are made here, so neither lives in the repository.
+
+on:
+  push:
+    branches: [main]
+    paths: ["crates/**", "demo/**", "Cargo.*", ".github/workflows/pages.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Cache DEM tiles
+        uses: actions/cache@v4
+        with:
+          path: demo/dem
+          key: dem-${{ hashFiles('demo/areas.json') }}
+      - name: Download DEM
+        run: python3 demo/fetch_dem.py
+      - name: Build tiles
+        run: ./demo/build.sh
+      - name: Assemble site
+        run: |
+          mkdir -p _site
+          cp demo/index.html demo/overlay.html demo/areas.json _site/
+          cp -r demo/tiles _site/tiles
+          touch _site/.nojekyll
+          du -sh _site
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
