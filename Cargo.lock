@@ -526,7 +526,7 @@ checksum = "048af31de955890c62a8506fec511335a5089e91e1c516537add16f96c507d84"
 
 [[package]]
 name = "imhof"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "flate2",
  "mlt-core",
@@ -537,7 +537,7 @@ dependencies = [
 
 [[package]]
 name = "imhof-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",

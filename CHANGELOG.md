@@ -6,6 +6,8 @@ All notable changes to imhof are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-20
+
 ### Added
 - PMTiles v3 output: `imhof build -o hillshade.pmtiles` writes one archive (MVT or MLT tiles,
   gzip-compressed, clustered, deduplicated, with leaf directories when needed) and
@@ -47,6 +49,7 @@ First release.
 - Demo on GitHub Pages: seven mountain areas, a colour editor with presets and per-level colours, and
   a page comparing imhof on an OpenFreeMap basemap with raster hillshade.
 
-[Unreleased]: https://github.com/mapgrove/imhof/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/mapgrove/imhof/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/mapgrove/imhof/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/mapgrove/imhof/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/mapgrove/imhof/releases/tag/v0.1.0

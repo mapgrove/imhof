@@ -32,7 +32,7 @@ cheap to restyle.
 imhof is not on crates.io yet. Install the CLI from Git, or build from a clone:
 
 ```bash
-cargo install --git https://github.com/mapgrove/imhof --tag v0.2.0 imhof-cli
+cargo install --git https://github.com/mapgrove/imhof --tag v0.3.0 imhof-cli
 ```
 
 ## Quick start
