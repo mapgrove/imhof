@@ -37,7 +37,7 @@ jobs:
       - name: Assemble site
         run: |
           mkdir -p _site
-          cp demo/index.html demo/overlay.html demo/areas.json _site/
+          cp demo/*.html demo/*.js demo/areas.json _site/
           cp -r demo/tiles _site/tiles
           touch _site/.nojekyll
           du -sh _site

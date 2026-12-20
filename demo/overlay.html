@@ -34,6 +34,12 @@ select{font:inherit;min-height:40px;padding:0 8px;border:1px solid var(--rule);b
 .areas button[aria-pressed=true]{background:var(--acc);border-color:var(--acc);color:#fff}
 button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
 .note{font-size:13px;color:var(--mute)}
+.ed-grid{display:grid;grid-template-columns:auto minmax(0,1fr) minmax(0,1fr);gap:6px 10px;align-items:center;margin:10px 0}
+.ed-h{font-size:12.5px;color:var(--mute)}
+.editor input[type=color]{width:100%;height:32px;padding:0 2px;border:1px solid var(--rule);border-radius:6px;background:#fff;cursor:pointer}
+.ed-actions{display:flex;gap:10px;align-items:center}
+.ed-actions button{font:inherit;font-size:14px;min-height:38px;padding:0 12px;border:1px solid var(--rule);border-radius:6px;background:#fff;cursor:pointer}
+.ed-msg{font-size:13px;color:var(--acc)}
 </style>
 </head>
 <body>
@@ -62,16 +68,14 @@ button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid 
   <div class="row"><input type="checkbox" id="compare" checked><label for="compare">Raster hillshade on the right</label></div>
   <div class="row"><input type="checkbox" id="imhofOn" checked><label for="imhofOn">imhof layer on the left</label></div>
 
-  <h2>imhof strength</h2>
-  <label for="sh">Shadow <output id="sho"></output></label>
-  <input type="range" id="sh" min="0" max="0.4" step="0.01" value="0.12">
-  <label for="hl">Highlight <output id="hlo"></output></label>
-  <input type="range" id="hl" min="0" max="0.6" step="0.01" value="0.3">
+  <h2>imhof colour</h2>
+  <div class="editor" id="editor"></div>
 
   <p class="note" style="margin-top:18px">Basemap © <a href="https://openfreemap.org">OpenFreeMap</a>, data © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors. Elevation: <a href="https://registry.opendata.aws/terrain-tiles/">Terrain Tiles</a>. The raster side loads Terrarium tiles straight from AWS; the vector side uses tiles from <code>demo/build.sh</code>.</p>
 </aside>
 
 <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+<script src="editor.js"></script>
 <script>
 {
 const $ = id => document.getElementById(id);
@@ -90,9 +94,10 @@ function addImhof(map) {
     attribution: 'Elevation: <a href="https://registry.opendata.aws/terrain-tiles/">Terrain Tiles</a>' });
   const before = firstAbove(map);
   map.addLayer({ id: 'imhof-shadow', type: 'fill', source: 'imhof', 'source-layer': 'hillshade',
-    filter: ['==', ['get', 'class'], 'shadow'], paint: { 'fill-color': '#1f3d2c', 'fill-opacity': +$('sh').value } }, before);
+    filter: ['==', ['get', 'class'], 'shadow'] }, before);
   map.addLayer({ id: 'imhof-highlight', type: 'fill', source: 'imhof', 'source-layer': 'hillshade',
-    filter: ['==', ['get', 'class'], 'highlight'], paint: { 'fill-color': '#ffffff', 'fill-opacity': +$('hl').value } }, before);
+    filter: ['==', ['get', 'class'], 'highlight'] }, before);
+  editor.apply();
   setImhofVisible();
 }
 
@@ -104,10 +109,16 @@ function addRaster(map) {
     paint: { 'hillshade-exaggeration': 0.5, 'hillshade-illumination-direction': 315 } }, firstAbove(map));
 }
 
+let levels = { shadow: 4, highlight: 2 };
+const editorMaps = [];
+const editor = imhofEditor({ root: $('editor'), maps: editorMaps, levels: () => levels, preset: 'neutral',
+  storageKey: 'imhof-colours-overlay', presets: ['neutral', 'flat', 'swiss', 'sepia', 'paper'],
+  ids: { shadow: 'imhof-shadow', highlight: 'imhof-highlight' } });
 const view = { center: [128.45, 37.95], zoom: 10, hash: true };
 const a = new maplibregl.Map({ container: 'a', style: styleUrl('liberty'), ...view });
 const b = new maplibregl.Map({ container: 'b', style: styleUrl('liberty'), center: view.center, zoom: view.zoom, attributionControl: false });
 a.addControl(new maplibregl.NavigationControl(), 'top-left');
+editorMaps.push(a);
 a.on('style.load', () => addImhof(a));
 b.on('style.load', () => addRaster(b));
 
@@ -149,26 +160,15 @@ function setImhofVisible() {
   for (const id of ['imhof-shadow', 'imhof-highlight']) if (a.getLayer(id)) a.setLayoutProperty(id, 'visibility', vis);
   $('tagA').textContent = $('imhofOn').checked ? 'imhof (vector)' : 'No hillshade';
 }
-function setStrength() {
-  $('sho').textContent = (+$('sh').value).toFixed(2);
-  $('hlo').textContent = (+$('hl').value).toFixed(2);
-  if (a.getLayer('imhof-shadow')) {
-    a.setPaintProperty('imhof-shadow', 'fill-opacity', +$('sh').value);
-    a.setPaintProperty('imhof-highlight', 'fill-opacity', +$('hl').value);
-  }
-}
 $('compare').addEventListener('change', e => {
   $('stage').classList.toggle('compare-off', !e.target.checked);
   b.resize();
 });
 $('imhofOn').addEventListener('change', setImhofVisible);
-$('sh').addEventListener('input', setStrength);
-$('hl').addEventListener('input', setStrength);
 $('basemap').addEventListener('change', e => {
   a.setStyle(styleUrl(e.target.value));
   b.setStyle(styleUrl(e.target.value));
 });
-setStrength();
 
 fetch(base + 'tiles/metadata.json', { cache: 'no-store' }).then(r => r.json()).then(m => {
   meta = m;
