@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>imhof on a basemap</title>
+<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css">
+<style>
+:root{--ink:#14211a;--mute:#5a6b60;--rule:#d7e0d8;--acc:#2c6a4c}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;color:var(--ink);display:grid;grid-template-columns:minmax(0,1fr) 320px;height:100vh}
+@media(max-width:760px){body{grid-template-columns:minmax(0,1fr);grid-template-rows:62vh auto;height:auto}}
+.stage{position:relative;overflow:hidden;min-height:360px}
+.map{position:absolute;inset:0}
+#b{clip-path:inset(0 0 0 50%)}
+.divider{position:absolute;top:0;bottom:0;left:50%;width:0;z-index:3;pointer-events:none}
+.divider::before{content:"";position:absolute;top:0;bottom:0;left:-1px;width:2px;background:#fff;box-shadow:0 0 0 1px rgba(0,0,0,.25)}
+.handle{position:absolute;top:50%;left:-22px;width:44px;height:44px;margin-top:-22px;border-radius:50%;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.35);cursor:ew-resize;pointer-events:auto;display:grid;place-items:center;font-size:16px;color:var(--ink);touch-action:none}
+.tag{position:absolute;top:10px;z-index:3;font-size:13px;font-weight:600;background:rgba(255,255,255,.9);padding:3px 8px;border-radius:4px;pointer-events:none}
+#tagA{left:10px}#tagB{right:10px}
+.compare-off #b,.compare-off .divider,.compare-off #tagB{display:none}
+aside{padding:18px 18px 24px;overflow:auto;border-left:1px solid var(--rule);background:#f7faf6}
+h1{font-size:22px;margin:0 0 4px}
+p{margin:0 0 14px;color:var(--mute)}
+h2{font-size:14px;margin:18px 0 8px}
+a{color:var(--acc)}
+label{display:flex;justify-content:space-between;gap:8px;align-items:center;margin:8px 0}
+select,input[type=range]{width:100%;accent-color:var(--acc)}
+select{font:inherit;min-height:40px;padding:0 8px;border:1px solid var(--rule);border-radius:6px;background:#fff}
+.row{display:flex;gap:8px;align-items:center;min-height:36px}
+.row label{margin:0}
+.areas{display:flex;flex-wrap:wrap;gap:6px}
+.areas button{font:inherit;font-size:13.5px;min-height:36px;padding:0 10px;border:1px solid var(--rule);border-radius:6px;background:#fff;color:var(--ink);cursor:pointer}
+.areas button[aria-pressed=true]{background:var(--acc);border-color:var(--acc);color:#fff}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+.note{font-size:13px;color:var(--mute)}
+</style>
+</head>
+<body>
+<div class="stage" id="stage">
+  <div class="map" id="a"></div>
+  <div class="map" id="b"></div>
+  <div class="divider" id="divider"><div class="handle" id="handle" role="slider" tabindex="0" aria-label="Compare position" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50">⇔</div></div>
+  <span class="tag" id="tagA">imhof (vector)</span>
+  <span class="tag" id="tagB">Raster hillshade</span>
+</div>
+<aside>
+  <h1>imhof on a basemap</h1>
+  <p>Vector hillshade slotted under roads, water and labels of an ordinary map, next to MapLibre's raster hillshade from the same DEM. <a href="./">Back to the tile demo</a></p>
+
+  <h2>Mountains</h2>
+  <div class="areas" id="areas"></div>
+
+  <h2>Basemap</h2>
+  <select id="basemap" aria-label="Basemap">
+    <option value="liberty">OpenFreeMap Liberty (colour)</option>
+    <option value="positron">OpenFreeMap Positron (light grey)</option>
+    <option value="bright">OpenFreeMap Bright</option>
+  </select>
+
+  <h2>Compare</h2>
+  <div class="row"><input type="checkbox" id="compare" checked><label for="compare">Raster hillshade on the right</label></div>
+  <div class="row"><input type="checkbox" id="imhofOn" checked><label for="imhofOn">imhof layer on the left</label></div>
+
+  <h2>imhof strength</h2>
+  <label for="sh">Shadow <output id="sho"></output></label>
+  <input type="range" id="sh" min="0" max="0.4" step="0.01" value="0.12">
+  <label for="hl">Highlight <output id="hlo"></output></label>
+  <input type="range" id="hl" min="0" max="0.6" step="0.01" value="0.3">
+
+  <p class="note" style="margin-top:18px">Basemap © <a href="https://openfreemap.org">OpenFreeMap</a>, data © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors. Elevation: <a href="https://registry.opendata.aws/terrain-tiles/">Terrain Tiles</a>. The raster side loads Terrarium tiles straight from AWS; the vector side uses tiles from <code>demo/build.sh</code>.</p>
+</aside>
+
+<script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+<script>
+{
+const $ = id => document.getElementById(id);
+const base = new URL('.', location.href).href;
+const styleUrl = name => `https://tiles.openfreemap.org/styles/${name}`;
+// The hillshade goes under the first of these, so roads, water and labels stay on top.
+const ABOVE = /water|road|highway|tunnel|bridge|railway|transportation|building|boundary|aeroway/;
+
+let meta = {};
+const firstAbove = map => (map.getStyle().layers.find(l => l.type === 'symbol' || ABOVE.test(l.id)) || {}).id;
+
+function addImhof(map) {
+  const v = meta.built_at ? '?v=' + meta.built_at : '';
+  map.addSource('imhof', { type: 'vector', tiles: [base + 'tiles/{z}/{x}/{y}.mvt' + v],
+    minzoom: meta.minzoom ?? 0, maxzoom: meta.maxzoom ?? 14,
+    attribution: 'Elevation: <a href="https://registry.opendata.aws/terrain-tiles/">Terrain Tiles</a>' });
+  const before = firstAbove(map);
+  map.addLayer({ id: 'imhof-shadow', type: 'fill', source: 'imhof', 'source-layer': 'hillshade',
+    filter: ['==', ['get', 'class'], 'shadow'], paint: { 'fill-color': '#1f3d2c', 'fill-opacity': +$('sh').value } }, before);
+  map.addLayer({ id: 'imhof-highlight', type: 'fill', source: 'imhof', 'source-layer': 'hillshade',
+    filter: ['==', ['get', 'class'], 'highlight'], paint: { 'fill-color': '#ffffff', 'fill-opacity': +$('hl').value } }, before);
+  setImhofVisible();
+}
+
+function addRaster(map) {
+  map.addSource('dem', { type: 'raster-dem', encoding: 'terrarium', tileSize: 256, maxzoom: 14,
+    tiles: ['https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png'],
+    attribution: 'Elevation: <a href="https://registry.opendata.aws/terrain-tiles/">Terrain Tiles</a>' });
+  map.addLayer({ id: 'raster-hillshade', type: 'hillshade', source: 'dem',
+    paint: { 'hillshade-exaggeration': 0.5, 'hillshade-illumination-direction': 315 } }, firstAbove(map));
+}
+
+const view = { center: [128.45, 37.95], zoom: 10, hash: true };
+const a = new maplibregl.Map({ container: 'a', style: styleUrl('liberty'), ...view });
+const b = new maplibregl.Map({ container: 'b', style: styleUrl('liberty'), center: view.center, zoom: view.zoom, attributionControl: false });
+a.addControl(new maplibregl.NavigationControl(), 'top-left');
+a.on('style.load', () => addImhof(a));
+b.on('style.load', () => addRaster(b));
+
+// Keep the two maps in step, whichever one is being moved.
+let syncing = false;
+const follow = (from, to) => from.on('move', () => {
+  if (syncing) return;
+  syncing = true;
+  to.jumpTo({ center: from.getCenter(), zoom: from.getZoom(), bearing: from.getBearing(), pitch: from.getPitch() });
+  syncing = false;
+});
+follow(a, b);
+follow(b, a);
+
+// Divider: drag the handle, or use arrow keys on it.
+let split = 50;
+function setSplit(pct) {
+  split = Math.max(0, Math.min(100, pct));
+  $('b').style.clipPath = `inset(0 0 0 ${split}%)`;
+  $('divider').style.left = split + '%';
+  $('handle').setAttribute('aria-valuenow', Math.round(split));
+}
+$('handle').addEventListener('pointerdown', e => {
+  e.preventDefault();
+  $('handle').setPointerCapture(e.pointerId);
+  const r = $('stage').getBoundingClientRect();
+  const move = ev => setSplit((ev.clientX - r.left) / r.width * 100);
+  const up = () => { $('handle').removeEventListener('pointermove', move); $('handle').removeEventListener('pointerup', up); };
+  $('handle').addEventListener('pointermove', move);
+  $('handle').addEventListener('pointerup', up);
+});
+$('handle').addEventListener('keydown', e => {
+  if (e.key === 'ArrowLeft') setSplit(split - 5);
+  if (e.key === 'ArrowRight') setSplit(split + 5);
+});
+
+function setImhofVisible() {
+  const vis = $('imhofOn').checked ? 'visible' : 'none';
+  for (const id of ['imhof-shadow', 'imhof-highlight']) if (a.getLayer(id)) a.setLayoutProperty(id, 'visibility', vis);
+  $('tagA').textContent = $('imhofOn').checked ? 'imhof (vector)' : 'No hillshade';
+}
+function setStrength() {
+  $('sho').textContent = (+$('sh').value).toFixed(2);
+  $('hlo').textContent = (+$('hl').value).toFixed(2);
+  if (a.getLayer('imhof-shadow')) {
+    a.setPaintProperty('imhof-shadow', 'fill-opacity', +$('sh').value);
+    a.setPaintProperty('imhof-highlight', 'fill-opacity', +$('hl').value);
+  }
+}
+$('compare').addEventListener('change', e => {
+  $('stage').classList.toggle('compare-off', !e.target.checked);
+  b.resize();
+});
+$('imhofOn').addEventListener('change', setImhofVisible);
+$('sh').addEventListener('input', setStrength);
+$('hl').addEventListener('input', setStrength);
+$('basemap').addEventListener('change', e => {
+  a.setStyle(styleUrl(e.target.value));
+  b.setStyle(styleUrl(e.target.value));
+});
+setStrength();
+
+fetch(base + 'tiles/metadata.json', { cache: 'no-store' }).then(r => r.json()).then(m => {
+  meta = m;
+  // The vector source may have been added before metadata arrived: re-add it with the right URL.
+  if (a.isStyleLoaded() && a.getSource('imhof')) {
+    a.removeLayer('imhof-shadow'); a.removeLayer('imhof-highlight'); a.removeSource('imhof');
+    addImhof(a);
+  }
+}).catch(() => {});
+
+fetch(base + 'areas.json').then(r => r.json()).then(areas => {
+  const box = $('areas');
+  areas.forEach(ar => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.textContent = ar.name;
+    btn.setAttribute('aria-pressed', 'false');
+    btn.addEventListener('click', () => {
+      box.querySelectorAll('button').forEach(x => x.setAttribute('aria-pressed', String(x === btn)));
+      a.flyTo({ center: ar.center, zoom: ar.zoom, speed: 2.5 });
+    });
+    box.append(btn);
+  });
+});
+}
+</script>
+</body>
+</html>

@@ -23,6 +23,10 @@ Mount Fuji, Denali, Kilimanjaro and Torres del Paine (`demo/areas.json`). Fetch 
 z12 tiles into `demo/dem/12/{x}/{y}.png` (about 50 MB, not in git), then run `demo/build.sh`. It
 passes one `--bbox` per area; `imhof build` takes any number of them.
 
+`demo/overlay.html` shows the tiles in use. imhof's layers are slotted under the roads, water and
+labels of an [OpenFreeMap](https://openfreemap.org) basemap. A swipe divider compares them with
+MapLibre's raster hillshade, which loads the same Terrarium DEM straight from AWS.
+
 Elevation data: [Terrain Tiles](https://registry.opendata.aws/terrain-tiles/) on AWS Open Data,
 which combines SRTM, GMTED, ETOPO1 and national datasets. See their
 [attribution list](https://github.com/tilezen/joerd/blob/master/docs/attribution.md).
