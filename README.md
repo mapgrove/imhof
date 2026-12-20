@@ -10,6 +10,31 @@ with no raster hillshade and no rebuild.
 Named after Eduard Imhof (1895–1986), whose *Cartographic Relief Presentation* set the standard for
 shaded relief.
 
+![imhof demo: Seoraksan in flat green steps, with the colour editor](docs/images/demo.jpg)
+
+## Why vector
+
+| | imhof (vector) | raster hillshade |
+|---|---|---|
+| Colour, opacity, dark mode | a style change, per level | a new tileset, or fixed grey |
+| High-DPI screens | sharp edges at any pixel ratio | blurry unless you ship @2x tiles |
+| Download (7 demo areas, z12) | 6.6 KB per tile, gzipped | 75.6 KB per Terrarium DEM tile, for MapLibre's client-side hillshade |
+| Look | a few flat steps, like map apps | continuous tone |
+
+The sizes are measured on the demo build: all z12 imhof tiles against the z12 Terrarium PNGs they were
+made from. imhof does not replace continuous-tone relief: it gives the calm, stepped look and keeps it
+cheap to restyle.
+
+![imhof under a basemap (left) next to MapLibre's raster hillshade (right)](docs/images/compare.jpg)
+
+## Install
+
+imhof is not on crates.io yet. Install the CLI from Git, or build from a clone:
+
+```bash
+cargo install --git https://github.com/mapgrove/imhof --tag v0.1.0 imhof-cli
+```
+
 ## Quick start
 
 ```bash
@@ -20,14 +45,31 @@ python3 -m http.server 8769 --directory demo   # then open http://localhost:8769
 
 `demo/style.json` shows per-zoom settings, such as raising the vertical exaggeration at low zooms.
 
-The demo page can also show seven real mountain areas: Seoraksan–Odaesan, Everest, the Matterhorn,
+## Demo
+
+The [live demo](https://mapgrove.github.io/imhof/) has two pages:
+- [`index.html`](https://mapgrove.github.io/imhof/): imhof tiles alone, with tile sizes per zoom,
+  tile boundaries and level outlines.
+- [`overlay.html`](https://mapgrove.github.io/imhof/overlay.html): imhof under a basemap, next to raster
+  hillshade.
+
+Both have a colour editor: presets (flat green, paper, Imhof Swiss, sepia, night, neutral for
+basemaps), a colour and opacity for the broadest and the narrowest level of each class, and
+**Copy style JSON**, which copies the MapLibre layers for your own style. Nothing is rebuilt; only
+paint properties change.
+
+The demo can also show seven real mountain areas: Seoraksan–Odaesan, Everest, the Matterhorn,
 Mount Fuji, Denali, Kilimanjaro and Torres del Paine (`demo/areas.json`). Run `python3 demo/fetch_dem.py` to download their
 Terrarium z12 tiles into `demo/dem/` (about 50 MB, not in git), then `demo/build.sh`. It
 passes one `--bbox` per area; `imhof build` takes any number of them.
 
-`demo/overlay.html` shows the tiles in use. imhof's layers are slotted under the roads, water and
-labels of an [OpenFreeMap](https://openfreemap.org) basemap. A swipe divider compares them with
-MapLibre's raster hillshade, which loads the same Terrarium DEM straight from AWS.
+`demo/overlay.html` slots imhof's layers under the roads, water and labels of an
+[OpenFreeMap](https://openfreemap.org) basemap. A swipe divider compares them with MapLibre's raster
+hillshade, which loads the same Terrarium DEM straight from AWS.
+
+The [Demo workflow](.github/workflows/pages.yml) runs on every push to `main`: it downloads the DEM
+(cached between runs), builds the tiles and deploys `demo/` to GitHub Pages. Neither DEM nor tiles
+are in the repository.
 
 Elevation data: [Terrain Tiles](https://registry.opendata.aws/terrain-tiles/) on AWS Open Data,
 which combines SRTM, GMTED, ETOPO1 and national datasets. See their
@@ -57,11 +99,38 @@ With the default **stacked** encoding, shadow level `k` covers everywhere at lea
 hairline gaps can appear between bands. The **bands** encoding stores only the band between thresholds,
 for comparison.
 
+## Styling
+
+One fill layer per class is enough. With the stacked encoding, the same low opacity on every level
+already darkens the steps:
+
 ```js
-{ id: 'shadow', type: 'fill', source: 'imhof', 'source-layer': 'hillshade',
+{ id: 'imhof-shadow', type: 'fill', source: 'imhof', 'source-layer': 'hillshade',
   filter: ['==', ['get', 'class'], 'shadow'],
-  paint: { 'fill-color': '#2b6b31', 'fill-opacity': 0.13 } }
+  paint: { 'fill-color': '#2b6b31', 'fill-opacity': 0.12 } }
 ```
+
+To give each level its own colour and opacity, interpolate on `level`. Here the shadow runs from
+green on the broadest level to a deep green on the narrowest (with four shadow levels, `level` is 0–3):
+
+```js
+paint: {
+  'fill-color':   ['interpolate', ['linear'], ['get', 'level'], 0, '#2b6b31', 3, '#1f4f25'],
+  'fill-opacity': ['interpolate', ['linear'], ['get', 'level'], 0, 0.12, 3, 0.14],
+}
+```
+
+On a basemap, add the imhof layers below the first road, water or label layer, so they shade the land
+cover but nothing drawn on top of it:
+
+```js
+const before = map.getStyle().layers.find(l => l.type === 'symbol' || /water|road|building/.test(l.id))?.id;
+map.addLayer(shadowLayer, before);
+map.addLayer(highlightLayer, before);
+```
+
+Over a coloured basemap, a neutral dark shadow and a white highlight at lower opacity (about 0.1 and
+0.15 per level) read better than tinted colours. The demo's **neutral** preset starts there.
 
 ## Pipeline
 
@@ -126,16 +195,32 @@ These settings control tile size most:
 - The number of levels: each level is one more set of overlapping rings.
 - `extent`: shorter coordinate deltas at 1024 than at 4096.
 
+## Known limitations
+
+- Very steep terrain, such as Everest at z12, fills large areas with the darkest level. Lower
+  `z_factor` or move the shadow thresholds for such areas with a zoom override.
+- Input is Terrarium PNG tiles or the synthetic source. GeoTIFF and Mapbox Terrain-RGB are not read yet.
+- Output is MVT only, written as a folder of `{z}/{x}/{y}.mvt` files.
+- Rings are not repaired after quantization; at very high `simplify` a ring can self-intersect.
+
 ## Status and roadmap
 
 This is an early version.
 - [x] Core pipeline, MVT encoder, CLI, Terrarium and synthetic sources, MapLibre demo
+- [x] Demo on GitHub Pages, with a colour editor and a basemap comparison
 - [ ] MLT (MapLibre Tile) output alongside MVT
 - [ ] PMTiles output
 - [ ] Repair rings that self-intersect after quantization
 - [ ] WASM build for building tiles in the browser
 - [ ] Landcover masks (shade only forest, or tint by class)
 - [x] Demo on real terrain: seven mountain areas worldwide
+
+## Versioning
+
+imhof follows [Semantic Versioning](https://semver.org). Before 1.0, a minor release (0.x) may change
+the tile schema, the configuration or the CLI; [CHANGELOG.md](CHANGELOG.md) says what changed and how
+to update a style. Each release is a Git tag, `vX.Y.Z`, with a GitHub release. The `generator` field
+in `metadata.json` records the version that built a tileset.
 
 ## License
 

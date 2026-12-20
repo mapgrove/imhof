@@ -132,6 +132,8 @@ const follow = (from, to) => from.on('move', () => {
 });
 follow(a, b);
 follow(b, a);
+// The left map may start from the URL hash; start the right one in the same place.
+b.jumpTo({ center: a.getCenter(), zoom: a.getZoom(), bearing: a.getBearing(), pitch: a.getPitch() });
 
 // Divider: drag the handle, or use arrow keys on it.
 let split = 50;

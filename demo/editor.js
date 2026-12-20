@@ -13,7 +13,7 @@
     swiss:  { name: 'Imhof Swiss', bg: '#e8e3cc', sd: ['#6c7aa0', '#2f3466'], so: [0.12, 0.16], hl: ['#fff2b8', '#fffbe8'], ho: [0.3, 0.4] },
     sepia:  { name: 'Sepia',       bg: '#efe2c8', sd: ['#8a6440', '#4a2c14'], so: [0.11, 0.15], hl: ['#fff6e4', '#ffffff'], ho: [0.3, 0.4] },
     night:  { name: 'Night',       bg: '#1d2b33', sd: ['#081016', '#000000'], so: [0.2, 0.26],  hl: ['#6f94aa', '#a8c8da'], ho: [0.1, 0.16] },
-    neutral:{ name: 'Neutral (for basemaps)', bg: '#f2efe9', sd: ['#2a3540', '#141c24'], so: [0.1, 0.13], hl: ['#ffffff', '#ffffff'], ho: [0.25, 0.35] },
+    neutral:{ name: 'Neutral (for basemaps)', bg: '#f2efe9', sd: ['#2a3540', '#141c24'], so: [0.1, 0.13], hl: ['#ffffff', '#ffffff'], ho: [0.12, 0.16] },
   };
 
   const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
