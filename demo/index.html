@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>imhof demo</title>
+<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css">
+<style>
+:root{--ink:#14211a;--mute:#5a6b60;--rule:#d7e0d8;--acc:#2c6a4c}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;color:var(--ink);display:grid;grid-template-columns:minmax(0,1fr) 320px;height:100vh}
+@media(max-width:760px){body{grid-template-columns:minmax(0,1fr);grid-template-rows:60vh auto;height:auto}}
+#map{min-height:360px}
+aside{padding:18px 18px 24px;overflow:auto;border-left:1px solid var(--rule);background:#f7faf6}
+h1{font-size:22px;margin:0 0 4px}
+p{margin:0 0 14px;color:var(--mute)}
+h2{font-size:14px;margin:18px 0 8px}
+label{display:flex;justify-content:space-between;gap:8px;align-items:center;margin:8px 0}
+select,input[type=range]{width:100%;accent-color:var(--acc)}
+select{font:inherit;min-height:40px;padding:0 8px;border:1px solid var(--rule);border-radius:6px;background:#fff}
+.row{display:flex;gap:8px;align-items:center;min-height:36px}
+table{width:100%;border-collapse:collapse;font-size:13px;font-variant-numeric:tabular-nums}
+th,td{text-align:right;padding:4px 6px;border-bottom:1px solid var(--rule)}
+th:first-child,td:first-child{text-align:left}
+tr.on td{background:#e3f0e3;font-weight:600}
+.note{font-size:13px;color:var(--mute)}
+code{font-size:12.5px}
+</style>
+</head>
+<body>
+<div id="map"></div>
+<aside>
+  <h1>imhof</h1>
+  <p>Vector hillshade tiles. Every shade on the map is a polygon in an MVT tile, so the colours and strength below change without rebuilding anything.</p>
+
+  <label for="preset">Style <span></span></label>
+  <select id="preset">
+    <option value="flat">Flat steps (map-app green)</option>
+    <option value="paper">Paper (grey on white)</option>
+    <option value="night">Night</option>
+  </select>
+
+  <h2>Strength per level</h2>
+  <label for="sh">Shadow <output id="sho"></output></label>
+  <input type="range" id="sh" min="0" max="0.4" step="0.01">
+  <label for="hl">Highlight <output id="hlo"></output></label>
+  <input type="range" id="hl" min="0" max="0.5" step="0.01">
+
+  <h2>Show</h2>
+  <div class="row"><input type="checkbox" id="bounds"><label for="bounds" style="margin:0">Tile boundaries</label></div>
+  <div class="row"><input type="checkbox" id="outline"><label for="outline" style="margin:0">Level outlines</label></div>
+
+  <h2>Tile size by zoom</h2>
+  <table id="stats"><thead><tr><th>z</th><th>tiles</th><th>mean gz</th><th>max gz</th><th>verts</th></tr></thead><tbody></tbody></table>
+  <p class="note" id="src" style="margin-top:8px"></p>
+</aside>
+
+<script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+<script>
+{
+const PRESETS = {
+  flat:  { bg: '#a6dc9e', sd: '#2b6b31', hl: '#d6f6cc', sa: 0.13, ha: 0.24 },
+  paper: { bg: '#f6f5f0', sd: '#3a3a40', hl: '#ffffff', sa: 0.09, ha: 0.5 },
+  night: { bg: '#1d2b33', sd: '#05090c', hl: '#7fa3b8', sa: 0.22, ha: 0.12 },
+};
+const $ = id => document.getElementById(id);
+const base = location.href.replace(/[^/]*$/, '');
+const kb = b => (b / 1024).toFixed(1) + ' KB';
+
+const map = new maplibregl.Map({
+  container: 'map',
+  center: [128.47, 37.93],
+  zoom: 11,
+  hash: true,
+  style: {
+    version: 8,
+    sources: { imhof: { type: 'vector', tiles: [base + 'tiles/{z}/{x}/{y}.mvt'], minzoom: 8, maxzoom: 13 } },
+    layers: [
+      { id: 'bg', type: 'background', paint: { 'background-color': PRESETS.flat.bg } },
+      { id: 'shadow', type: 'fill', source: 'imhof', 'source-layer': 'hillshade', filter: ['==', ['get', 'class'], 'shadow'],
+        paint: { 'fill-color': PRESETS.flat.sd, 'fill-opacity': PRESETS.flat.sa } },
+      { id: 'highlight', type: 'fill', source: 'imhof', 'source-layer': 'hillshade', filter: ['==', ['get', 'class'], 'highlight'],
+        paint: { 'fill-color': PRESETS.flat.hl, 'fill-opacity': PRESETS.flat.ha } },
+      { id: 'outline', type: 'line', source: 'imhof', 'source-layer': 'hillshade', layout: { visibility: 'none' },
+        paint: { 'line-color': ['match', ['get', 'class'], 'shadow', '#7a1f3d', '#1f4f7a'], 'line-width': 0.6 } },
+    ],
+  },
+});
+map.addControl(new maplibregl.NavigationControl(), 'top-left');
+
+function applyPreset() {
+  const p = PRESETS[$('preset').value];
+  $('sh').value = p.sa; $('hl').value = p.ha;
+  map.setPaintProperty('bg', 'background-color', p.bg);
+  map.setPaintProperty('shadow', 'fill-color', p.sd);
+  map.setPaintProperty('highlight', 'fill-color', p.hl);
+  applyStrength();
+}
+function applyStrength() {
+  $('sho').textContent = (+$('sh').value).toFixed(2);
+  $('hlo').textContent = (+$('hl').value).toFixed(2);
+  map.setPaintProperty('shadow', 'fill-opacity', +$('sh').value);
+  map.setPaintProperty('highlight', 'fill-opacity', +$('hl').value);
+}
+map.on('load', () => {
+  applyPreset();
+  $('preset').addEventListener('change', applyPreset);
+  $('sh').addEventListener('input', applyStrength);
+  $('hl').addEventListener('input', applyStrength);
+  $('bounds').addEventListener('change', e => { map.showTileBoundaries = e.target.checked; });
+  $('outline').addEventListener('change', e => map.setLayoutProperty('outline', 'visibility', e.target.checked ? 'visible' : 'none'));
+});
+
+let zooms = [];
+function drawStats() {
+  const z = Math.min(13, Math.floor(map.getZoom()));
+  $('stats').tBodies[0].innerHTML = zooms.map(s =>
+    `<tr class="${s.zoom === z ? 'on' : ''}"><td>${s.zoom}</td><td>${s.tiles}</td><td>${kb(s.mean_gzip_bytes)}</td><td>${kb(s.max_gzip_bytes)}</td><td>${s.mean_vertices}</td></tr>`).join('');
+}
+fetch(base + 'tiles/stats.json').then(r => r.json()).then(s => {
+  zooms = s.zooms;
+  $('src').textContent = `DEM: ${s.dem}. Built with ${s.config.shadow.length} shadow and ${s.config.highlight.length} highlight levels, extent ${s.config.extent}, ${s.config.encoding} encoding.`;
+  drawStats();
+}).catch(() => { $('src').textContent = 'No tiles/stats.json yet: run imhof build -o demo/tiles first.'; });
+map.on('zoomend', drawStats);
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = ["crates/imhof", "crates/imhof-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "BSD-3-Clause"
+repository = "https://github.com/mapgrove/imhof"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

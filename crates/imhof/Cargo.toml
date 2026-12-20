@@ -1,0 +1,16 @@
+[package]
+name = "imhof"
+description = "Vector hillshade tiles from any DEM: flat, stepped shadow and highlight polygons encoded as MVT."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["hillshade", "terrain", "mvt", "vector-tiles", "cartography"]
+categories = ["science::geo", "graphics"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+png = "0.17"
+
+[dev-dependencies]
+serde_json = "1"

@@ -1,0 +1,231 @@
+use anyhow::{bail, Context, Result};
+use clap::{Parser, Subcommand};
+use flate2::{write::GzEncoder, Compression};
+use imhof::{render_tile, Config, DemSource, Synthetic, TerrariumDir, TileId};
+use rayon::prelude::*;
+use serde_json::json;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+#[derive(Parser)]
+#[command(
+    name = "imhof",
+    version,
+    about = "Vector hillshade tiles (MVT) from any DEM"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Build a folder of {z}/{x}/{y}.mvt tiles for an area.
+    Build(Build),
+    /// Print the default style as JSON, to copy into a config file.
+    Config,
+}
+
+#[derive(clap::Args)]
+struct Build {
+    /// Elevation source: `synthetic[:SEED]`, or `terrarium:DIR@ZOOM` for Terrarium PNG tiles.
+    #[arg(long, default_value = "synthetic")]
+    dem: String,
+    /// Area as minlon,minlat,maxlon,maxlat.
+    #[arg(
+        long,
+        value_delimiter = ',',
+        allow_negative_numbers = true,
+        required = true
+    )]
+    bbox: Vec<f64>,
+    #[arg(long, default_value_t = 8)]
+    minzoom: u8,
+    #[arg(long, default_value_t = 12)]
+    maxzoom: u8,
+    /// Style config (JSON). See `imhof config`.
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// Output folder.
+    #[arg(long, short)]
+    out: PathBuf,
+    /// Report tiles larger than this, in gzipped kilobytes.
+    #[arg(long, default_value_t = 100.0)]
+    budget_kb: f64,
+}
+
+fn main() -> Result<()> {
+    match Cli::parse().cmd {
+        Cmd::Config => {
+            println!("{}", serde_json::to_string_pretty(&Config::default())?);
+            Ok(())
+        }
+        Cmd::Build(b) => build(b),
+    }
+}
+
+fn source(spec: &str) -> Result<Box<dyn DemSource>> {
+    if let Some(rest) = spec.strip_prefix("synthetic") {
+        let seed = rest
+            .strip_prefix(':')
+            .map(str::parse)
+            .transpose()
+            .context("synthetic seed")?
+            .unwrap_or(7);
+        return Ok(Box::new(Synthetic::new(seed)));
+    }
+    if let Some(rest) = spec.strip_prefix("terrarium:") {
+        let (dir, zoom) = rest
+            .rsplit_once('@')
+            .context("terrarium source needs DIR@ZOOM")?;
+        return Ok(Box::new(TerrariumDir::new(
+            dir,
+            zoom.parse().context("terrarium zoom")?,
+        )));
+    }
+    bail!("unknown --dem {spec:?}: use synthetic[:SEED] or terrarium:DIR@ZOOM")
+}
+
+fn tile_range(bbox: &[f64], z: u8) -> (u32, u32, u32, u32) {
+    let n = f64::from(1u32 << z);
+    let tx = |lon: f64| (((lon + 180.0) / 360.0 * n).floor().clamp(0.0, n - 1.0)) as u32;
+    let ty = |lat: f64| {
+        let r = lat.clamp(-85.0511, 85.0511).to_radians();
+        (((1.0 - (r.tan() + 1.0 / r.cos()).ln() / std::f64::consts::PI) / 2.0 * n)
+            .floor()
+            .clamp(0.0, n - 1.0)) as u32
+    };
+    (tx(bbox[0]), ty(bbox[3]), tx(bbox[2]), ty(bbox[1]))
+}
+
+fn gzip_len(bytes: &[u8]) -> usize {
+    let mut e = GzEncoder::new(Vec::new(), Compression::default());
+    e.write_all(bytes).unwrap();
+    e.finish().unwrap().len()
+}
+
+fn percentile(sorted: &[usize], p: f64) -> usize {
+    if sorted.is_empty() {
+        return 0;
+    }
+    sorted[((sorted.len() - 1) as f64 * p).round() as usize]
+}
+
+fn build(b: Build) -> Result<()> {
+    if b.bbox.len() != 4 || b.bbox[0] >= b.bbox[2] || b.bbox[1] >= b.bbox[3] {
+        bail!("--bbox needs minlon,minlat,maxlon,maxlat");
+    }
+    if b.minzoom > b.maxzoom || b.maxzoom > 18 {
+        bail!("zooms must satisfy minzoom <= maxzoom <= 18");
+    }
+    let config: Config = match &b.config {
+        Some(p) => serde_json::from_str(
+            &std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?,
+        )
+        .with_context(|| format!("parsing {}", p.display()))?,
+        None => Config::default(),
+    };
+    config.validate().map_err(anyhow::Error::msg)?;
+    let dem = source(&b.dem)?;
+    prepare_out(&b.out, b.minzoom, b.maxzoom)?;
+
+    println!("zoom  tiles  empty   mean KB  mean gz KB  p95 gz KB  max gz KB  vertices/tile  time");
+    let mut zoom_stats = Vec::new();
+    for z in b.minzoom..=b.maxzoom {
+        let (x0, y0, x1, y1) = tile_range(&b.bbox, z);
+        let ids: Vec<TileId> = (y0..=y1)
+            .flat_map(|y| (x0..=x1).map(move |x| TileId { z, x, y }))
+            .collect();
+        let t0 = Instant::now();
+        let results: Vec<_> = ids
+            .par_iter()
+            .map(|&id| -> Result<Option<(TileId, usize, usize, usize)>> {
+                let Some(t) = render_tile(dem.as_ref(), id, &config) else {
+                    return Ok(None);
+                };
+                let dir = b.out.join(format!("{}/{}", id.z, id.x));
+                std::fs::create_dir_all(&dir)?;
+                std::fs::write(dir.join(format!("{}.mvt", id.y)), &t.bytes)?;
+                Ok(Some((id, t.bytes.len(), gzip_len(&t.bytes), t.vertices)))
+            })
+            .collect::<Result<_>>()?;
+        let made: Vec<_> = results.into_iter().flatten().collect();
+        let mut gz: Vec<usize> = made.iter().map(|m| m.2).collect();
+        gz.sort_unstable();
+        let n = made.len().max(1) as f64;
+        let mean_raw = made.iter().map(|m| m.1).sum::<usize>() as f64 / n / 1024.0;
+        let mean_gz = gz.iter().sum::<usize>() as f64 / n / 1024.0;
+        let verts = made.iter().map(|m| m.3).sum::<usize>() as f64 / n;
+        let largest = made.iter().max_by_key(|m| m.2);
+        println!(
+            "{z:>4}  {:>5}  {:>5}  {mean_raw:>8.1}  {mean_gz:>10.1}  {:>9.1}  {:>9.1}  {verts:>13.0}  {:.1}s",
+            made.len(),
+            ids.len() - made.len(),
+            percentile(&gz, 0.95) as f64 / 1024.0,
+            percentile(&gz, 1.0) as f64 / 1024.0,
+            t0.elapsed().as_secs_f64()
+        );
+        let over: Vec<_> = made
+            .iter()
+            .filter(|m| m.2 as f64 / 1024.0 > b.budget_kb)
+            .collect();
+        if !over.is_empty() {
+            println!(
+                "      {} tiles over {} KB gzipped, e.g. {}/{}/{}",
+                over.len(),
+                b.budget_kb,
+                over[0].0.z,
+                over[0].0.x,
+                over[0].0.y
+            );
+        }
+        zoom_stats.push(json!({
+            "zoom": z, "tiles": made.len(), "empty": ids.len() - made.len(),
+            "mean_bytes": (mean_raw * 1024.0).round(), "mean_gzip_bytes": (mean_gz * 1024.0).round(),
+            "p95_gzip_bytes": percentile(&gz, 0.95), "max_gzip_bytes": percentile(&gz, 1.0),
+            "largest": largest.map(|m| format!("{}/{}/{}", m.0.z, m.0.x, m.0.y)),
+            "mean_vertices": verts.round(),
+        }));
+    }
+
+    let layer = &config.style.layer;
+    let metadata = json!({
+        "tilejson": "3.0.0",
+        "generator": format!("imhof {}", env!("CARGO_PKG_VERSION")),
+        "tiles": ["{z}/{x}/{y}.mvt"],
+        "minzoom": b.minzoom,
+        "maxzoom": b.maxzoom,
+        "bounds": b.bbox,
+        "vector_layers": [{ "id": layer, "fields": { "class": "String", "level": "Number" } }],
+    });
+    std::fs::write(
+        b.out.join("metadata.json"),
+        serde_json::to_string_pretty(&metadata)?,
+    )?;
+    let stats = json!({ "dem": b.dem, "config": config, "zooms": zoom_stats });
+    std::fs::write(
+        b.out.join("stats.json"),
+        serde_json::to_string_pretty(&stats)?,
+    )?;
+    println!("wrote {}", b.out.display());
+    Ok(())
+}
+
+/// Clears zoom folders of an earlier imhof build in `out`, so no stale tiles stay behind.
+/// Folders that imhof did not write (no metadata.json from imhof) are left alone.
+fn prepare_out(out: &Path, minzoom: u8, maxzoom: u8) -> Result<()> {
+    let meta = out.join("metadata.json");
+    if let Ok(text) = std::fs::read_to_string(&meta) {
+        if text.contains("\"generator\": \"imhof") {
+            for z in minzoom..=maxzoom {
+                let dir = out.join(z.to_string());
+                if dir.is_dir() {
+                    std::fs::remove_dir_all(&dir)?;
+                }
+            }
+        }
+    }
+    std::fs::create_dir_all(out)?;
+    Ok(())
+}
