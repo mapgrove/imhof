@@ -1,4 +1,4 @@
-//! A PMTiles v3 archive writer: one file holding every tile, read over HTTP range requests.
+//! PMTiles v3 archives: one file holding every tile, read over HTTP range requests.
 //!
 //! Spec: <https://github.com/protomaps/PMTiles/blob/main/spec/v3/spec.md>. Tiles are stored
 //! gzip-compressed, clustered in tile-id order, with identical tiles stored once. Directories and
@@ -19,16 +19,17 @@
 //! # Ok::<(), std::io::Error>(())
 //! ```
 
+pub use crate::pmtiles_reader::{PmtilesReader, TileType};
 use crate::tile::{TileFormat, TileId};
 use flate2::{write::GzEncoder, Compression};
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 
-const HEADER_LEN: usize = 127;
+pub(crate) const HEADER_LEN: usize = 127;
 /// Header plus root directory must fit in the first 16 KiB.
 const MAX_ROOT_LEN: usize = 16_384 - HEADER_LEN;
-const GZIP: u8 = 2;
+pub(crate) const GZIP: u8 = 2;
 
 /// Gzip-compresses a tile or directory, the way the archive stores them.
 pub fn gzip(bytes: &[u8]) -> Vec<u8> {
@@ -96,11 +97,11 @@ pub struct Written {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Entry {
-    tile_id: u64,
-    offset: u64,
-    length: u32,
-    run_length: u32,
+pub(crate) struct Entry {
+    pub(crate) tile_id: u64,
+    pub(crate) offset: u64,
+    pub(crate) length: u32,
+    pub(crate) run_length: u32,
 }
 
 /// A tile in the spool: 32 bytes of memory each, for as many tiles as the archive has.

@@ -76,9 +76,28 @@ Elevation data: [Terrain Tiles](https://registry.opendata.aws/terrain-tiles/) on
 which combines SRTM, GMTED, ETOPO1 and national datasets. See their
 [attribution list](https://github.com/tilezen/joerd/blob/master/docs/attribution.md).
 
-`--dem synthetic` (the default) draws procedural mountains, so the demo needs no downloads. For real
-terrain, point imhof at a folder of Terrarium PNG tiles (`{z}/{x}/{y}.png`, as in the AWS
-`elevation-tiles-prod/terrarium` set):
+`--dem synthetic` (the default) draws procedural mountains, so the demo needs no downloads. Real terrain
+comes from a PMTiles archive or a folder of tiles, both in the Terrarium encoding.
+
+**An archive**, such as [Mapterhorn](https://mapterhorn.com/data-access/)'s: the world at zooms 0 to 12 in
+one file, with 512-pixel WebP tiles. Cut out an area with the
+[pmtiles](https://github.com/protomaps/go-pmtiles) tool, then build from it:
+
+```bash
+pmtiles extract https://download.mapterhorn.com/planet.pmtiles dem.pmtiles --bbox=7.3,45.7,8.0,46.2
+imhof build --dem pmtiles:dem.pmtiles --bbox=7.4,45.8,7.9,46.1 --minzoom 5 --maxzoom 13 -o tiles
+```
+
+- Every zoom is read from the archive's own tiles. A 512-pixel tile holds the detail of the next zoom, so
+  zooms up to 13 use what the z12 tiles have; higher ones are interpolated.
+- Tiles for zooms up to 12 need the archive up to z11 only (`pmtiles extract --maxzoom=11`): 92 GB instead
+  of 356 GB for the world.
+- Extract a slightly larger area than you build, so that shading at the edge sees the terrain beyond.
+- Where an archive reaches further in some places than in others, name a zoom it has everywhere:
+  `--dem pmtiles:dem.pmtiles@12`.
+- WebP and PNG tiles of 256, 512 or more pixels work.
+
+**A folder** of 256-pixel PNG tiles (`{z}/{x}/{y}.png`), as in the AWS `elevation-tiles-prod/terrarium` set:
 
 ```bash
 imhof build --dem terrarium:./dem@12 --bbox ... --minzoom 8 --maxzoom 14 -o tiles
@@ -86,9 +105,13 @@ imhof build --dem terrarium:./dem@12 --bbox ... --minzoom 8 --maxzoom 14 -o tile
 
 Zooms below the DEM's zoom are averaged from it, zooms above are interpolated.
 
+**Credit**: most elevation data asks for attribution. An archive's own is copied into the output's metadata;
+for a folder, pass it with `--attribution "..."`. A DEM tile that cannot be read stops the build.
+
 ### Large areas
 
-For a country or more, store the averaged DEM once before building:
+An archive is ready for any area. With a folder, for a country or more, store the averaged DEM once before
+building:
 
 ```bash
 imhof overviews --dem terrarium:./dem@12   # writes ./dem/12-overviews/{z}/{x}/{y}.png
@@ -296,7 +319,8 @@ These settings control tile size most:
 - The largest build so far is the world at zooms 0 to 7. Higher zooms are not tested at that scale.
 - Very steep terrain, such as Everest at z12, fills large areas with the darkest level. Lower
   `z_factor` or move the shadow thresholds for such areas with a zoom override.
-- Input is Terrarium PNG tiles or the synthetic source. GeoTIFF and Mapbox Terrain-RGB are not read yet.
+- Input is Terrarium tiles, in a folder or a PMTiles archive on disk, or the synthetic source. GeoTIFF and
+  Mapbox Terrain-RGB are not read yet, nor archives over HTTP.
 - A PMTiles build needs free disk space for twice the archive: tiles wait in `<output>.part` until the
   directories in front of them can be written.
 - Rings are not repaired after quantization; at very high `simplify` a ring can self-intersect.
@@ -306,7 +330,7 @@ These settings control tile size most:
 This is an early version.
 - [x] Core pipeline, MVT encoder, CLI, Terrarium and synthetic sources, MapLibre demo
 - [x] MLT (MapLibre Tile) output alongside MVT
-- [x] PMTiles archives
+- [x] PMTiles archives, as output and as elevation input
 - [x] Whole-world builds: DEM overviews, no sea floor, progress, and continuing after an interruption
 - [x] Demo on GitHub Pages, with a colour editor and a basemap comparison
 - [ ] Repair rings that self-intersect after quantization

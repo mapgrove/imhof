@@ -319,3 +319,94 @@ fn an_interrupted_folder_continues_or_restarts() {
     assert!(!text.contains("continuing"));
     same(&expected, &again);
 }
+
+/// The metadata an archive carries.
+fn metadata(archive: &str) -> String {
+    let reader = imhof::pmtiles::PmtilesReader::open(archive).unwrap();
+    reader.metadata().to_owned()
+}
+
+#[test]
+fn a_pmtiles_dem_gives_the_same_tiles_as_a_folder() {
+    use imhof::pmtiles::{gzip, Archive, PmtilesWriter};
+    let dir = Folder::new("pmtiles-dem");
+    let root = dir.0.join("dem");
+    let mut writer = PmtilesWriter::new(imhof::TileFormat::Mvt);
+    for (x, y) in [(870, 395), (871, 395), (870, 396)] {
+        put_dem_tile(&root, 10, x, y);
+        let png = std::fs::read(root.join(format!("10/{x}/{y}.png"))).unwrap();
+        writer
+            .add_gzipped(imhof::TileId { z: 10, x, y }, &gzip(&png))
+            .unwrap();
+    }
+    let credit = r#"{"attribution":"Survey of <b>Somewhere</b>"}"#;
+    let mut bytes = Vec::new();
+    let archive = Archive {
+        metadata: credit.to_owned(),
+        ..Archive::default()
+    };
+    writer.finish(&mut bytes, &archive).unwrap();
+    bytes[99] = 2; // the tiles are PNG
+    let file = dir.path("dem@home.pmtiles");
+    std::fs::write(&file, &bytes).unwrap();
+
+    let from_folder = format!("--dem=terrarium:{}@10", root.display());
+    let from_archive = format!("--dem=pmtiles:{file}");
+    let build = |dem: &str, out: &str, more: &[&str]| {
+        let args = [
+            "build",
+            dem,
+            "--bbox=125,37,130,39",
+            "--minzoom=10",
+            "--maxzoom=11",
+            "-o",
+            out,
+        ];
+        succeeds(&[&args, more].concat())
+    };
+    let (a, b) = (dir.path("folder"), dir.path("archive"));
+    build(&from_folder, &a, &[]);
+    build(&from_archive, &b, &[]);
+    let tiles = files(&a, "mvt");
+    assert!(tiles.len() > 3);
+    assert_eq!(tiles, files(&b, "mvt"));
+    for t in &tiles {
+        let read = |out: &str| std::fs::read(Path::new(out).join(t).with_extension("mvt")).unwrap();
+        assert_eq!(read(&a), read(&b), "{}", t.display());
+    }
+
+    // The credit comes from the DEM, or from the command line.
+    let json = |out: &str| std::fs::read_to_string(Path::new(out).join("metadata.json")).unwrap();
+    assert!(json(&b).contains("Survey of <b>Somewhere</b>"));
+    assert!(!json(&a).contains("attribution"));
+    let out = dir.path("out.pmtiles");
+    build(&from_archive, &out, &[]);
+    assert!(metadata(&out).contains("Survey of <b>Somewhere</b>"));
+    build(&from_folder, &out, &["--attribution=Us"]);
+    assert!(metadata(&out).contains(r#""attribution":"Us""#));
+
+    let err = fails(&["build", &from_archive, AREA, "--minzoom=8", "-o", &a]);
+    assert!(err.contains("starts at zoom 10"), "{err}");
+    let err = fails(&["overviews", &from_archive]);
+    assert!(err.contains("needs no overviews"), "{err}");
+}
+
+#[test]
+fn a_damaged_dem_tile_stops_the_build() {
+    let dir = Folder::new("damaged-dem");
+    let root = dir.0.join("dem");
+    put_dem_tile(&root, 10, 870, 395);
+    std::fs::write(root.join("10/870/396.png"), b"half a download").unwrap();
+    let dem = format!("--dem=terrarium:{}@10", root.display());
+    let out = dir.path("tiles");
+    let err = fails(&[
+        "build",
+        &dem,
+        "--bbox=125,37,130,39",
+        "--minzoom=10",
+        "--maxzoom=10",
+        "-o",
+        &out,
+    ]);
+    assert!(err.contains("396.png is not a readable"), "{err}");
+}

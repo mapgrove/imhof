@@ -5,7 +5,9 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use imhof::pmtiles::{self, Archive, PmtilesWriter};
 use imhof::terrarium::OverviewState;
-use imhof::{render_levels, Config, DemSource, Synthetic, TerrariumDir, TileFormat, TileId};
+use imhof::{
+    render_levels, Config, DemSource, Synthetic, TerrariumDir, TerrariumPmtiles, TileFormat, TileId,
+};
 use journal::{Batch, Journal, Size};
 use progress::Progress;
 use rayon::prelude::*;
@@ -47,7 +49,8 @@ struct Overviews {
 
 #[derive(clap::Args)]
 struct Build {
-    /// Elevation source: `synthetic[:SEED]`, or `terrarium:DIR@ZOOM` for Terrarium PNG tiles.
+    /// Elevation source: `synthetic[:SEED]`, `terrarium:DIR@ZOOM` for Terrarium PNG tiles, or
+    /// `pmtiles:FILE[@MAXZOOM]` for an archive of Terrarium WebP or PNG tiles, such as Mapterhorn's.
     #[arg(long, default_value = "synthetic")]
     dem: String,
     /// Area as minlon,minlat,maxlon,maxlat. Repeat for several areas.
@@ -72,6 +75,10 @@ struct Build {
     /// metadata.json points at the first.
     #[arg(long, value_delimiter = ',', default_value = "mvt")]
     format: Vec<Format>,
+    /// Credit for the elevation data, as text or HTML, stored in the output's metadata. By default
+    /// taken from a `pmtiles:` source.
+    #[arg(long)]
+    attribution: Option<String>,
     /// Report tiles larger than this, in gzipped kilobytes.
     #[arg(long, default_value_t = 100.0)]
     budget_kb: f64,
@@ -228,9 +235,15 @@ fn main() -> Result<()> {
     }
 }
 
-/// The elevation source for a build from `minzoom` up, and a number that tells its tiles apart from
-/// other tiles in the same folder.
-fn source(spec: &str, cache_mb: usize, minzoom: u8) -> Result<(Box<dyn DemSource>, u64)> {
+struct Source {
+    dem: Box<dyn DemSource>,
+    /// Tells its tiles apart from other tiles under the same name.
+    fingerprint: u64,
+    attribution: Option<String>,
+}
+
+/// The elevation source for a build from `minzoom` up.
+fn source(spec: &str, cache_mb: usize, minzoom: u8) -> Result<Source> {
     if let Some(rest) = spec.strip_prefix("synthetic") {
         let seed = rest
             .strip_prefix(':')
@@ -238,7 +251,14 @@ fn source(spec: &str, cache_mb: usize, minzoom: u8) -> Result<(Box<dyn DemSource
             .transpose()
             .context("synthetic seed")?
             .unwrap_or(7);
-        return Ok((Box::new(Synthetic::new(seed)), 0));
+        return Ok(Source {
+            dem: Box::new(Synthetic::new(seed)),
+            fingerprint: 0,
+            attribution: None,
+        });
+    }
+    if let Some(rest) = spec.strip_prefix("pmtiles:") {
+        return pmtiles_source(rest, cache_mb, minzoom);
     }
     if spec.starts_with("terrarium:") {
         let mut dem = terrarium(spec, cache_mb)?;
@@ -258,9 +278,47 @@ fn source(spec: &str, cache_mb: usize, minzoom: u8) -> Result<(Box<dyn DemSource
             }
         }
         let fingerprint = dem.fingerprint();
-        return Ok((Box::new(dem), fingerprint));
+        return Ok(Source {
+            dem: Box::new(dem),
+            fingerprint,
+            attribution: None,
+        });
     }
-    bail!("unknown --dem {spec:?}: use synthetic[:SEED] or terrarium:DIR@ZOOM")
+    bail!(
+        "unknown --dem {spec:?}: use synthetic[:SEED], terrarium:DIR@ZOOM or pmtiles:FILE[@MAXZOOM]"
+    )
+}
+
+fn pmtiles_source(spec: &str, cache_mb: usize, minzoom: u8) -> Result<Source> {
+    // An @ may also be part of the file name.
+    let (file, cap) = match spec.rsplit_once('@').map(|(f, z)| (f, z.parse::<u8>())) {
+        Some((file, Ok(zoom))) => (file, Some(zoom)),
+        _ => (spec, None),
+    };
+    let mut dem = TerrariumPmtiles::open(file)
+        .with_context(|| format!("reading {file}"))?
+        .with_cache_bytes(cache_mb << 20);
+    let (lowest, highest) = dem.archive().zooms();
+    if minzoom < lowest {
+        bail!("{file} starts at zoom {lowest}: pass --minzoom {lowest} or higher");
+    }
+    if let Some(zoom) = cap {
+        if !(lowest..=highest).contains(&zoom) {
+            bail!("{file} has zooms {lowest} to {highest}, not {zoom}");
+        }
+        dem = dem.with_max_zoom(zoom);
+    }
+    let metadata: serde_json::Value =
+        serde_json::from_str(dem.archive().metadata()).unwrap_or_default();
+    let text = |key: &str| metadata[key].as_str().filter(|s| !s.is_empty());
+    if let Some(other) = text("encoding").filter(|e| *e != "terrarium") {
+        bail!("{file} holds {other} elevations; only the terrarium encoding can be read");
+    }
+    Ok(Source {
+        fingerprint: dem.archive().fingerprint(),
+        attribution: text("attribution").map(str::to_owned),
+        dem: Box::new(dem),
+    })
 }
 
 fn terrarium(spec: &str, cache_mb: usize) -> Result<TerrariumDir> {
@@ -280,6 +338,9 @@ fn terrarium(spec: &str, cache_mb: usize) -> Result<TerrariumDir> {
 }
 
 fn overviews(o: Overviews) -> Result<()> {
+    if o.dem.starts_with("pmtiles:") {
+        bail!("a pmtiles: source needs no overviews: `build` reads the archive's own low zooms");
+    }
     let dem = terrarium(&o.dem, o.cache_mb)?.with_stored_overviews();
     let dir = dem.overview_dir();
     let t0 = Instant::now();
@@ -339,7 +400,17 @@ fn build(b: Build) -> Result<()> {
         None => Config::default(),
     };
     config.validate().map_err(anyhow::Error::msg)?;
-    let (dem, dem_fingerprint) = source(&b.dem, b.cache_mb, b.minzoom)?;
+    let Source {
+        dem,
+        fingerprint: dem_fingerprint,
+        attribution,
+    } = source(&b.dem, b.cache_mb, b.minzoom)?;
+    let attribution = b.attribution.clone().or(attribution);
+    if attribution.is_none() && !b.dem.starts_with("synthetic") {
+        eprintln!(
+            "note: the tiles will not credit the elevation data; pass --attribution to do so"
+        );
+    }
 
     let mut formats: Vec<TileFormat> = Vec::new();
     for f in &b.format {
@@ -475,6 +546,9 @@ fn build(b: Build) -> Result<()> {
                     Ok(Some(made))
                 })
                 .collect::<Result<_>>()?;
+            if let Some(failure) = dem.failure() {
+                bail!("{failure}");
+            }
             if let Some((writer, file)) = &mut spool {
                 for (&id, made) in batch.iter().zip(&results) {
                     for made in made.iter().flatten() {
@@ -558,15 +632,17 @@ fn build(b: Build) -> Result<()> {
             journal.finish();
             bail!("no tiles to write: the areas have no relief in this DEM");
         }
-        let metadata = json!({
+        let mut metadata = json!({
             "name": "imhof hillshade",
             "description": "Vector hillshade: shadow and highlight levels as polygons",
-            "attribution": "Elevation: <a href=\"https://registry.opendata.aws/terrain-tiles/\">Terrain Tiles</a>",
             "type": "overlay",
             "generator": format!("imhof {}", env!("CARGO_PKG_VERSION")),
             "vector_layers": [{ "id": layer, "minzoom": b.minzoom, "maxzoom": b.maxzoom,
                                 "fields": { "class": "String", "level": "Number" } }],
         });
+        if let Some(text) = attribution {
+            metadata["attribution"] = text.into();
+        }
         let file = std::fs::File::create(&b.out)
             .with_context(|| format!("creating {}", b.out.display()))?;
         let written = writer.finish(
@@ -593,7 +669,7 @@ fn build(b: Build) -> Result<()> {
         return Ok(());
     }
 
-    let metadata = json!({
+    let mut metadata = json!({
         "tilejson": "3.0.0",
         "generator": format!("imhof {}", env!("CARGO_PKG_VERSION")),
         "built_at": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
@@ -606,6 +682,9 @@ fn build(b: Build) -> Result<()> {
         "bounds": bounds,
         "vector_layers": [{ "id": layer, "fields": { "class": "String", "level": "Number" } }],
     });
+    if let Some(text) = attribution {
+        metadata["attribution"] = text.into();
+    }
     std::fs::write(
         b.out.join("metadata.json"),
         serde_json::to_string_pretty(&metadata)?,
