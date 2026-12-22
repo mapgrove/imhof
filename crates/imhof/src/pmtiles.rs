@@ -163,12 +163,16 @@ impl<S: Read + Write + Seek> PmtilesWriter<S> {
     /// Adds a tile whose bytes are already gzip-compressed (see [`gzip`]). Adding the same tile
     /// twice keeps the last one. After an error the writer cannot be used further.
     pub fn add_gzipped(&mut self, id: TileId, gzipped: &[u8]) -> io::Result<()> {
+        self.spool.write_all(gzipped)?;
+        self.record(id, gzipped)
+    }
+
+    fn record(&mut self, id: TileId, gzipped: &[u8]) -> io::Result<()> {
         let invalid = |what| io::Error::new(io::ErrorKind::InvalidInput, what);
         let length = u32::try_from(gzipped.len()).map_err(|_| invalid("tile over 4 GiB"))?;
         if length == 0 {
             return Err(invalid("empty tile"));
         }
-        self.spool.write_all(gzipped)?;
         let mut hasher = DefaultHasher::new();
         hasher.write(gzipped);
         self.records.push(Record {
@@ -182,6 +186,20 @@ impl<S: Read + Write + Seek> PmtilesWriter<S> {
         self.min_zoom = self.min_zoom.min(id.z);
         self.max_zoom = self.max_zoom.max(id.z);
         Ok(())
+    }
+
+    /// Adds the next tile of a spool that an earlier writer left behind, to carry on where it
+    /// stopped. Give the spool to [`with_spool`](Self::with_spool) at its start, name its tiles in
+    /// the order they were added, with their gzipped lengths, and only then add new ones.
+    pub fn add_spooled(&mut self, id: TileId, length: u32) -> io::Result<()> {
+        let mut bytes = vec![0; length as usize];
+        self.spool.read_exact(&mut bytes)?;
+        self.record(id, &bytes)
+    }
+
+    /// Bytes of tile data added so far.
+    pub fn spooled(&self) -> u64 {
+        self.spooled
     }
 
     pub fn len(&self) -> usize {
@@ -662,6 +680,27 @@ mod tests {
             let at = u(56) + e.offset as usize;
             assert_eq!(&file[at..at + e.length as usize], bytes);
         }
+    }
+
+    #[test]
+    fn a_left_behind_spool_can_be_continued() {
+        let tiles = some_tiles();
+        let (expected, _) = write(PmtilesWriter::new(TileFormat::Mvt), &tiles);
+        let (before, after) = tiles.split_at(700);
+        let mut first = PmtilesWriter::new(TileFormat::Mvt);
+        for (id, bytes) in before {
+            first.add_gzipped(*id, bytes).unwrap();
+        }
+        let spool = Cursor::new(first.spool.into_inner());
+
+        let mut second = PmtilesWriter::with_spool(TileFormat::Mvt, spool);
+        for (id, bytes) in before {
+            second.add_spooled(*id, bytes.len() as u32).unwrap();
+        }
+        assert_eq!(second.spooled(), first.spooled);
+        assert!(second.add_spooled(t(9, 0, 0), 1).is_err(), "nothing left");
+        let (file, _) = write(second, after);
+        assert!(file == expected);
     }
 
     #[test]
