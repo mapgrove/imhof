@@ -3,109 +3,11 @@
 
 use crate::grid::Grid;
 use crate::tile::{TileId, TILE_PX};
-use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::Arc;
 
 pub trait DemSource: Send + Sync {
     /// Elevations in metres for `tile` plus `pad` pixels on every side: a grid of
     /// `(256 + 2 * pad)` pixels square, or `None` when the source has no data there.
     fn window(&self, tile: TileId, pad: u32) -> Option<Grid>;
-}
-
-/// A folder of Terrarium-encoded PNG tiles (`{z}/{x}/{y}.png`) at one zoom, such as the AWS
-/// open "elevation-tiles-prod/terrarium" set. Lower zooms are averaged from it, higher zooms
-/// interpolated.
-pub struct TerrariumDir {
-    pub root: PathBuf,
-    pub zoom: u8,
-}
-
-type Pixels = Option<Arc<Vec<f32>>>;
-
-impl TerrariumDir {
-    pub fn new(root: impl Into<PathBuf>, zoom: u8) -> Self {
-        Self {
-            root: root.into(),
-            zoom,
-        }
-    }
-
-    fn load(&self, x: u32, y: u32) -> Pixels {
-        let path = self.root.join(format!("{}/{x}/{y}.png", self.zoom));
-        let file = std::fs::File::open(path).ok()?;
-        let mut dec = png::Decoder::new(std::io::BufReader::new(file));
-        dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-        let mut reader = dec.read_info().ok()?;
-        let mut buf = vec![0; reader.output_buffer_size()];
-        let info = reader.next_frame(&mut buf).ok()?;
-        let ch = info.color_type.samples();
-        if ch < 3 || info.width != TILE_PX || info.height != TILE_PX {
-            return None;
-        }
-        let px = buf[..info.buffer_size()]
-            .chunks_exact(ch)
-            .map(|p| f32::from(p[0]) * 256.0 + f32::from(p[1]) + f32::from(p[2]) / 256.0 - 32768.0)
-            .collect();
-        Some(Arc::new(px))
-    }
-}
-
-impl DemSource for TerrariumDir {
-    fn window(&self, tile: TileId, pad: u32) -> Option<Grid> {
-        let size = (TILE_PX + 2 * pad) as usize;
-        let world = (TILE_PX as u64) << self.zoom; // source pixels around the world
-        let mut cache: HashMap<(u32, u32), Pixels> = HashMap::new();
-        let mut any = false;
-        let mut sample = |sx: i64, sy: i64| -> f32 {
-            let sx = sx.rem_euclid(world as i64) as u64;
-            let sy = sy.clamp(0, world as i64 - 1) as u64;
-            let key = ((sx / 256) as u32, (sy / 256) as u32);
-            let px = cache.entry(key).or_insert_with(|| self.load(key.0, key.1));
-            match px {
-                Some(p) => {
-                    any = true;
-                    p[(sy % 256 * 256 + sx % 256) as usize]
-                }
-                None => 0.0,
-            }
-        };
-
-        let origin = |t: u32| i64::from(t) * i64::from(TILE_PX) - i64::from(pad);
-        let mut g = Grid::new(size, size, 0.0);
-        if tile.z <= self.zoom {
-            let f = 1i64 << (self.zoom - tile.z);
-            let (ox, oy) = (origin(tile.x) * f, origin(tile.y) * f);
-            let n = (f * f) as f32;
-            for j in 0..size {
-                for i in 0..size {
-                    let mut acc = 0.0;
-                    for b in 0..f {
-                        for a in 0..f {
-                            acc += sample(ox + i as i64 * f + a, oy + j as i64 * f + b);
-                        }
-                    }
-                    g.set(i, j, acc / n);
-                }
-            }
-        } else {
-            let f = f64::from(1u32 << (tile.z - self.zoom));
-            for j in 0..size {
-                for i in 0..size {
-                    // Pixel centre in source pixels, then bilinear between the four nearest centres.
-                    let sx = (origin(tile.x) as f64 + i as f64 + 0.5) / f - 0.5;
-                    let sy = (origin(tile.y) as f64 + j as f64 + 0.5) / f - 0.5;
-                    let (x0, y0) = (sx.floor(), sy.floor());
-                    let (fx, fy) = ((sx - x0) as f32, (sy - y0) as f32);
-                    let (x0, y0) = (x0 as i64, y0 as i64);
-                    let top = sample(x0, y0) * (1.0 - fx) + sample(x0 + 1, y0) * fx;
-                    let bot = sample(x0, y0 + 1) * (1.0 - fx) + sample(x0 + 1, y0 + 1) * fx;
-                    g.set(i, j, top * (1.0 - fy) + bot * fy);
-                }
-            }
-        }
-        any.then_some(g)
-    }
 }
 
 /// Procedural mountains, for demos and tests without downloading elevation data. Detail finer

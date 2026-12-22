@@ -1,6 +1,7 @@
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use imhof::pmtiles::{self, Archive, PmtilesWriter};
+use imhof::terrarium::OverviewState;
 use imhof::{render_levels, Config, DemSource, Synthetic, TerrariumDir, TileFormat, TileId};
 use rayon::prelude::*;
 use serde_json::json;
@@ -23,8 +24,21 @@ struct Cli {
 enum Cmd {
     /// Build a folder of {z}/{x}/{y}.mvt or .mlt tiles, or one .pmtiles archive, for an area.
     Build(Build),
+    /// Store the DEM averaged for every zoom below its own, so builds at low zooms start fast.
+    /// `build` picks the result up by itself.
+    Overviews(Overviews),
     /// Print the default style as JSON, to copy into a config file.
     Config,
+}
+
+#[derive(clap::Args)]
+struct Overviews {
+    /// Elevation source: `terrarium:DIR@ZOOM`. Overviews go to DIR/ZOOM-overviews.
+    #[arg(long)]
+    dem: String,
+    /// Memory for decoded DEM tiles, in megabytes.
+    #[arg(long, default_value_t = 512)]
+    cache_mb: usize,
 }
 
 #[derive(clap::Args)]
@@ -57,6 +71,9 @@ struct Build {
     /// Report tiles larger than this, in gzipped kilobytes.
     #[arg(long, default_value_t = 100.0)]
     budget_kb: f64,
+    /// Memory for decoded DEM tiles, in megabytes.
+    #[arg(long, default_value_t = 512)]
+    cache_mb: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -84,10 +101,12 @@ fn main() -> Result<()> {
             Ok(())
         }
         Cmd::Build(b) => build(b),
+        Cmd::Overviews(o) => overviews(o),
     }
 }
 
-fn source(spec: &str) -> Result<Box<dyn DemSource>> {
+/// The elevation source for a build from `minzoom` up.
+fn source(spec: &str, cache_mb: usize, minzoom: u8) -> Result<Box<dyn DemSource>> {
     if let Some(rest) = spec.strip_prefix("synthetic") {
         let seed = rest
             .strip_prefix(':')
@@ -97,16 +116,67 @@ fn source(spec: &str) -> Result<Box<dyn DemSource>> {
             .unwrap_or(7);
         return Ok(Box::new(Synthetic::new(seed)));
     }
-    if let Some(rest) = spec.strip_prefix("terrarium:") {
-        let (dir, zoom) = rest
-            .rsplit_once('@')
-            .context("terrarium source needs DIR@ZOOM")?;
-        return Ok(Box::new(TerrariumDir::new(
-            dir,
-            zoom.parse().context("terrarium zoom")?,
-        )));
+    if spec.starts_with("terrarium:") {
+        let mut dem = terrarium(spec, cache_mb)?;
+        if minzoom < dem.zoom() {
+            let dir = dem.overview_dir();
+            match dem.overview_state() {
+                OverviewState::Ready => {
+                    println!("reading overviews from {}", dir.display());
+                    dem = dem.with_stored_overviews();
+                }
+                OverviewState::Outdated => bail!(
+                    "the overviews in {} are unfinished or do not match the DEM tiles: run \
+                     `imhof overviews --dem {spec}` again, or delete that folder",
+                    dir.display()
+                ),
+                OverviewState::Missing => {}
+            }
+        }
+        return Ok(Box::new(dem));
     }
     bail!("unknown --dem {spec:?}: use synthetic[:SEED] or terrarium:DIR@ZOOM")
+}
+
+fn terrarium(spec: &str, cache_mb: usize) -> Result<TerrariumDir> {
+    let (dir, zoom) = spec
+        .strip_prefix("terrarium:")
+        .and_then(|rest| rest.rsplit_once('@'))
+        .context("a terrarium source is written terrarium:DIR@ZOOM")?;
+    let zoom: u8 = zoom.parse().context("terrarium zoom")?;
+    if zoom > 24 {
+        bail!("terrarium zoom {zoom} is above 24");
+    }
+    let dem = TerrariumDir::new(dir, zoom).with_cache_bytes(cache_mb << 20);
+    if dem.tiles(zoom).next().is_none() {
+        bail!("no {{x}}/{{y}}.png tiles in {dir}/{zoom}");
+    }
+    Ok(dem)
+}
+
+fn overviews(o: Overviews) -> Result<()> {
+    let dem = terrarium(&o.dem, o.cache_mb)?.with_stored_overviews();
+    let dir = dem.overview_dir();
+    let t0 = Instant::now();
+    dem.begin_overviews()
+        .with_context(|| format!("writing to {}", dir.display()))?;
+    let mut total = 0;
+    for z in (0..dem.zoom()).rev() {
+        let mut ids: Vec<TileId> = dem.tiles(z).collect();
+        ids.sort_unstable_by_key(|&id| pmtiles::tile_id(id));
+        ids.par_iter()
+            .try_for_each(|&id| dem.write_overview(id))
+            .with_context(|| format!("overviews for zoom {z}"))?;
+        total += ids.len();
+        println!("zoom {z:>2}: {} tiles", ids.len());
+    }
+    dem.finish_overviews()?;
+    println!(
+        "wrote {total} overviews to {} in {:.1}s",
+        dir.display(),
+        t0.elapsed().as_secs_f64()
+    );
+    Ok(())
 }
 
 fn tile_range(bbox: &[f64], z: u8) -> (u32, u32, u32, u32) {
@@ -144,7 +214,7 @@ fn build(b: Build) -> Result<()> {
         None => Config::default(),
     };
     config.validate().map_err(anyhow::Error::msg)?;
-    let dem = source(&b.dem)?;
+    let dem = source(&b.dem, b.cache_mb, b.minzoom)?;
 
     let mut formats: Vec<TileFormat> = Vec::new();
     for f in &b.format {
@@ -168,7 +238,7 @@ fn build(b: Build) -> Result<()> {
     println!("zoom  format  tiles  empty   mean KB  mean gz KB  p95 gz KB  max gz KB  vertices/tile  time");
     let mut zoom_stats = Vec::new();
     for z in b.minzoom..=b.maxzoom {
-        let ids: Vec<TileId> = areas
+        let mut ids: Vec<TileId> = areas
             .iter()
             .flat_map(|a| {
                 let (x0, y0, x1, y1) = tile_range(a, z);
@@ -177,6 +247,8 @@ fn build(b: Build) -> Result<()> {
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
+        // Neighbours follow each other along the Hilbert curve, so they share cached DEM tiles.
+        ids.sort_unstable_by_key(|&id| pmtiles::tile_id(id));
         let t0 = Instant::now();
         // Each tile is built once and encoded in every format.
         let results: Vec<Option<Vec<Made>>> = ids

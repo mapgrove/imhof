@@ -126,3 +126,86 @@ fn printed_config_is_accepted() {
         &out,
     ]);
 }
+
+/// Writes a Terrarium DEM tile with ridges running across it.
+fn put_dem_tile(root: &Path, z: u8, x: u32, y: u32) {
+    let dir = root.join(format!("{z}/{x}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut rgb = Vec::new();
+    for j in 0..256u32 {
+        for i in 0..256u32 {
+            let (a, b) = (f64::from(x * 256 + i), f64::from(y * 256 + j));
+            let metres = 1500.0 + 900.0 * (a / 23.0).sin() * (b / 31.0).cos();
+            let v = ((metres + 32768.0) * 256.0) as u32;
+            rgb.extend_from_slice(&v.to_be_bytes()[1..]);
+        }
+    }
+    let file = std::fs::File::create(dir.join(format!("{y}.png"))).unwrap();
+    let mut png = png::Encoder::new(file, 256, 256);
+    png.set_color(png::ColorType::Rgb);
+    let mut writer = png.write_header().unwrap();
+    writer.write_image_data(&rgb).unwrap();
+}
+
+#[test]
+fn overviews_do_not_change_the_tiles() {
+    let dir = Folder::new("overviews");
+    let root = dir.0.join("dem");
+    for (x, y) in [(870, 395), (871, 395), (870, 396), (877, 393)] {
+        put_dem_tile(&root, 10, x, y);
+    }
+    let dem = format!("--dem=terrarium:{}@10", root.display());
+    let build = |out: &str| {
+        succeeds(&[
+            "build",
+            &dem,
+            "--bbox=125,37,130,39",
+            "--minzoom=5",
+            "--maxzoom=10",
+            "-o",
+            out,
+        ])
+    };
+    let (computed, stored) = (dir.path("computed"), dir.path("stored"));
+    assert!(!build(&computed).contains("reading overviews"));
+    succeeds(&["overviews", &dem]);
+    assert!(build(&stored).contains("reading overviews"));
+
+    let tiles = files(&computed, "mvt");
+    assert!(tiles.iter().any(|t| t.starts_with("7")), "{tiles:?}");
+    assert_eq!(tiles, files(&stored, "mvt"));
+    for t in &tiles {
+        let read = |out: &str| std::fs::read(Path::new(out).join(t).with_extension("mvt")).unwrap();
+        assert_eq!(read(&computed), read(&stored), "{}", t.display());
+    }
+
+    // More DEM tiles make the overviews out of date; zooms that do not use them still build.
+    put_dem_tile(&root, 10, 872, 395);
+    let out = dir.path("grown");
+    let err = fails(&[
+        "build",
+        &dem,
+        "--bbox=125,37,130,39",
+        "--minzoom=5",
+        "-o",
+        &out,
+    ]);
+    assert!(err.contains("do not match the DEM"), "{err}");
+    succeeds(&[
+        "build",
+        &dem,
+        "--bbox=125,37,130,39",
+        "--minzoom=10",
+        "--maxzoom=10",
+        "-o",
+        &out,
+    ]);
+}
+
+#[test]
+fn an_empty_dem_folder_is_an_error() {
+    let dir = Folder::new("empty");
+    let dem = format!("--dem=terrarium:{}@12", dir.0.display());
+    let err = fails(&["build", &dem, AREA, "-o", &dir.path("tiles")]);
+    assert!(err.contains("no {x}/{y}.png tiles"), "{err}");
+}

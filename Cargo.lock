@@ -543,6 +543,7 @@ dependencies = [
  "clap",
  "flate2",
  "imhof",
+ "png",
  "rayon",
  "serde_json",
 ]
