@@ -410,3 +410,100 @@ fn a_damaged_dem_tile_stops_the_build() {
     ]);
     assert!(err.contains("396.png is not a readable"), "{err}");
 }
+
+/// A running `imhof serve` that stops when the test ends.
+struct Server {
+    process: std::process::Child,
+    address: String,
+}
+
+impl Server {
+    fn start(args: &[&str]) -> Self {
+        use std::io::BufRead;
+        let mut process = Command::new(env!("CARGO_BIN_EXE_imhof"))
+            .args(["serve", "--port=0"])
+            .args(args)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let lines = std::io::BufReader::new(process.stdout.take().unwrap()).lines();
+        let address = lines
+            .map(Result::unwrap)
+            .find_map(|l| Some(l.strip_prefix("http://")?.split('/').next()?.to_owned()))
+            .expect("the address of the page");
+        Self { process, address }
+    }
+
+    /// Status and body.
+    fn request(&self, method: &str, path: &str, body: &str) -> (u16, Vec<u8>) {
+        use std::io::{Read, Write};
+        let mut stream = std::net::TcpStream::connect(&self.address).unwrap();
+        write!(
+            stream,
+            "{method} {path} HTTP/1.0\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).unwrap();
+        let end = answer.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&answer[..end]).into_owned();
+        let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+        (status, answer[end + 4..].to_vec())
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+#[test]
+fn serve_shows_the_tiles_build_would_make() {
+    let dir = Folder::new("serve");
+    let server = Server::start(&[]);
+    let config = r#"{"azimuth":200,"zooms":{"11":{"z_factor":2,"shadow":[0.6,0.4]}}}"#;
+    let file = dir.path("style.json");
+    std::fs::write(&file, config).unwrap();
+    let out = dir.path("tiles");
+    succeeds(&[
+        "build",
+        AREA,
+        "--minzoom=11",
+        "--maxzoom=12",
+        "--config",
+        &file,
+        "-o",
+        &out,
+    ]);
+    let tiles = files(&out, "mvt");
+    assert!(tiles.len() > 2);
+    for t in &tiles {
+        let built = std::fs::read(Path::new(&out).join(t).with_extension("mvt")).unwrap();
+        let path = format!("/tiles/{}", t.with_extension("").display());
+        assert!(
+            server.request("POST", &path, config) == (200, built),
+            "{path}"
+        );
+    }
+
+    let text = |method, path, body| {
+        let (status, body) = server.request(method, path, body);
+        (status, String::from_utf8(body).unwrap())
+    };
+    let (status, page) = text("GET", "/", "");
+    assert!(status == 200 && page.contains("imhof preview"));
+    assert!(text("GET", "/info", "").1.contains(r#""dem":"synthetic""#));
+    assert_eq!(text("GET", "/failure", ""), (200, String::new()));
+    assert_eq!(text("POST", "/check", config).0, 204);
+    let (status, reason) = text("POST", "/check", r#"{"smooth":99}"#);
+    assert!(status == 400 && reason.contains("smooth is 99"), "{reason}");
+    assert_eq!(
+        text("POST", "/tiles/15/0/0", "{}").0,
+        404,
+        "above --maxzoom"
+    );
+    assert_eq!(text("GET", "/etc/passwd", "").0, 404);
+}

@@ -38,6 +38,7 @@ pub struct PmtilesReader {
     tiles_gzipped: bool,
     tile_type: TileType,
     zooms: (u8, u8),
+    bounds: [f64; 4],
     fingerprint: u64,
     leaves: Mutex<Leaves>,
 }
@@ -122,6 +123,10 @@ impl PmtilesReader {
                 n => TileType::Unknown(n),
             },
             zooms: (h[100], h[101]),
+            bounds: [102, 106, 110, 114].map(|at| {
+                let e7 = i32::from_le_bytes(h[at..at + 4].try_into().expect("four bytes"));
+                f64::from(e7) / 1e7
+            }),
             fingerprint,
             leaves: Mutex::default(),
             file,
@@ -135,6 +140,11 @@ impl PmtilesReader {
     /// The lowest and highest zoom.
     pub fn zooms(&self) -> (u8, u8) {
         self.zooms
+    }
+
+    /// West, south, east, north in degrees, as the archive states them.
+    pub fn bounds(&self) -> [f64; 4] {
+        self.bounds
     }
 
     /// The JSON metadata object, as text.
@@ -338,6 +348,7 @@ mod tests {
         let r = PmtilesReader::open(&path).unwrap();
         assert_eq!((r.tile_type(), r.zooms()), (TileType::Mvt, (z, z)));
         assert_eq!(r.metadata(), "{}");
+        assert_eq!(r.bounds(), Archive::default().bounds);
         for id in all() {
             assert_eq!(r.tile(id).unwrap(), content(id.x, id.y), "{id:?}");
         }

@@ -9,10 +9,13 @@ All notable changes to imhof are recorded here. The format follows
 ### Added
 - `--dem pmtiles:FILE[@MAXZOOM]` reads Terrarium WebP or PNG tiles of 256, 512 or more pixels from a PMTiles
   archive, such as [Mapterhorn](https://mapterhorn.com)'s world. Low zooms come from the archive's own tiles.
+- `imhof serve` shows the hillshade on a map in the browser and redraws it while you change light, levels and
+  shapes, for all zooms or a range of them. The result downloads as a config file for `imhof build`.
 - `--attribution`: credit for the elevation data in the output's metadata.
 - Library: `TerrariumPmtiles`, `pmtiles::PmtilesReader` and `DemSource::failure`.
 
 ### Changed
+- Config values that make no sense, such as `"extent": 0` or `"smooth": 200`, are refused.
 - A DEM tile that cannot be read stops the build. It used to count as sea level.
 
 ### Fixed

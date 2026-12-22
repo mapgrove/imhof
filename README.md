@@ -256,6 +256,24 @@ For each tile:
 
 ## Configuration
 
+### Preview
+
+`imhof serve` opens a map whose tiles are made as you look at them, with a control for each setting:
+
+```bash
+imhof serve --dem pmtiles:dem.pmtiles     # then open http://127.0.0.1:7788/
+```
+
+Move the light, change levels or smooth the shapes, and the map redraws at once, with the size of the tiles
+on screen next to it. Settings apply to all zooms or to a range you set apart. "Download style.json" gives
+the config file for `imhof build --config style.json`; `serve --config style.json` picks it up again. The
+tiles are the ones `build` would write.
+
+The page is reachable from your own computer only, and loads MapLibre from unpkg.com. With a `terrarium:`
+folder, tiles start four zooms below the DEM's unless `imhof overviews` has run.
+
+### Config file
+
 `imhof config` prints the defaults. Any setting can be overridden for a zoom or a zoom range:
 
 ```json
@@ -333,6 +351,7 @@ This is an early version.
 - [x] PMTiles archives, as output and as elevation input
 - [x] Whole-world builds: DEM overviews, no sea floor, progress, and continuing after an interruption
 - [x] Demo on GitHub Pages, with a colour editor and a basemap comparison
+- [x] Live preview of the settings in the browser
 - [ ] Repair rings that self-intersect after quantization
 - [ ] WASM build for building tiles in the browser
 - [ ] Landcover masks (shade only forest, or tint by class)
