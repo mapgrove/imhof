@@ -6,6 +6,8 @@ All notable changes to imhof are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-22
+
 ### Added
 - `imhof overviews --dem terrarium:DIR@ZOOM` stores the DEM averaged for every lower zoom in
   `DIR/ZOOM-overviews`. `imhof build` reads them from there, and stops if DEM tiles were added or
@@ -20,9 +22,9 @@ All notable changes to imhof are recorded here. The format follows
 
 ### Changed
 - **The sea floor is no longer shaded**: `sea_level` is 0 by default, which also flattens land below sea
-  level. Set it to `null` for the shading of 0.3.
+  level. Set it to `null` to shade both as before.
 - PMTiles builds keep tile data on disk, in `<output>.part`, instead of in memory; 32 bytes per tile
-  stay in memory. The file is deleted at the end. Archives are byte for byte the same.
+  stay in memory. The file is deleted at the end.
 - `imhof build` works through each zoom in batches, so memory no longer grows with the tile count
   beyond a few bytes per tile.
 - Library: `PmtilesWriter::with_spool` takes a file for the tile data; `new` still keeps it in memory.
@@ -85,7 +87,8 @@ First release.
 - Demo on GitHub Pages: seven mountain areas, a colour editor with presets and per-level colours, and
   a page comparing imhof on an OpenFreeMap basemap with raster hillshade.
 
-[Unreleased]: https://github.com/mapgrove/imhof/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/mapgrove/imhof/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/mapgrove/imhof/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/mapgrove/imhof/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/mapgrove/imhof/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/mapgrove/imhof/releases/tag/v0.1.0
