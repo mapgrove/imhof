@@ -6,7 +6,6 @@ use imhof::{render_levels, Config, DemSource, Synthetic, TerrariumDir, TileForma
 use rayon::prelude::*;
 use serde_json::json;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::time::Instant;
 
 #[derive(Parser)]
@@ -91,8 +90,95 @@ impl From<Format> for TileFormat {
     }
 }
 
-/// One encoded tile: its id, raw and gzipped size, and vertex count.
-type Made = (TileId, usize, usize, usize);
+/// Tiles rendered before their results are written and counted. Large enough to keep every core
+/// busy, small enough to hold in memory.
+const BATCH: usize = 4096;
+
+/// One tile in one format. `gzipped` is empty when the tile already went to a folder.
+struct Made {
+    bytes: usize,
+    gzip_bytes: usize,
+    vertices: usize,
+    gzipped: Vec<u8>,
+}
+
+/// Tile sizes of one zoom in one format.
+#[derive(Default)]
+struct Sizes {
+    gzip: Vec<u32>,
+    bytes: u64,
+    vertices: u64,
+    largest: Option<(usize, TileId)>,
+    over_budget: usize,
+    first_over: Option<TileId>,
+}
+
+impl Sizes {
+    fn add(&mut self, id: TileId, made: &Made, budget_kb: f64) {
+        self.gzip.push(made.gzip_bytes as u32);
+        self.bytes += made.bytes as u64;
+        self.vertices += made.vertices as u64;
+        if self.largest.is_none_or(|(n, _)| made.gzip_bytes >= n) {
+            self.largest = Some((made.gzip_bytes, id));
+        }
+        if made.gzip_bytes as f64 / 1024.0 > budget_kb {
+            self.over_budget += 1;
+            self.first_over.get_or_insert(id);
+        }
+    }
+}
+
+/// Tile data waiting for the archive to be written: `<archive>.part`, deleted when dropped.
+struct Spool(PathBuf);
+
+impl Spool {
+    fn create(archive: &Path) -> Result<(Self, std::fs::File)> {
+        let mut path = archive.as_os_str().to_owned();
+        path.push(".part");
+        let path = PathBuf::from(path);
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .with_context(|| format!("creating {}", path.display()))?;
+        Ok((Self(path), file))
+    }
+}
+
+impl Drop for Spool {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// The tiles of zoom `z` in any of the given `(x0, y0, x1, y1)` ranges, once each, along the
+/// Hilbert curve: neighbours follow each other, so they share cached DEM tiles, and tiles reach a
+/// PMTiles archive in its own order. Holds only a few tiles at a time.
+fn tiles_in(ranges: Vec<(u32, u32, u32, u32)>, z: u8) -> impl Iterator<Item = TileId> {
+    let mut stack = vec![TileId { z: 0, x: 0, y: 0 }];
+    std::iter::from_fn(move || loop {
+        let t = stack.pop()?;
+        let up = z - t.z;
+        let wanted = ranges.iter().any(|&(x0, y0, x1, y1)| {
+            (x0 >> up..=x1 >> up).contains(&t.x) && (y0 >> up..=y1 >> up).contains(&t.y)
+        });
+        if !wanted {
+            continue;
+        }
+        if up == 0 {
+            return Some(t);
+        }
+        let mut children = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(i, j)| TileId {
+            z: t.z + 1,
+            x: t.x * 2 + i,
+            y: t.y * 2 + j,
+        });
+        children.sort_unstable_by_key(|&c| std::cmp::Reverse(pmtiles::tile_id(c)));
+        stack.extend(children);
+    })
+}
 
 fn main() -> Result<()> {
     match Cli::parse().cmd {
@@ -191,7 +277,7 @@ fn tile_range(bbox: &[f64], z: u8) -> (u32, u32, u32, u32) {
     (tx(bbox[0]), ty(bbox[3]), tx(bbox[2]), ty(bbox[1]))
 }
 
-fn percentile(sorted: &[usize], p: f64) -> usize {
+fn percentile(sorted: &[u32], p: f64) -> u32 {
     if sorted.is_empty() {
         return 0;
     }
@@ -222,14 +308,15 @@ fn build(b: Build) -> Result<()> {
             formats.push((*f).into());
         }
     }
-    let writer = if b.out.extension().is_some_and(|e| e == "pmtiles") {
+    let mut archive = if b.out.extension().is_some_and(|e| e == "pmtiles") {
         if formats.len() != 1 {
             bail!("a .pmtiles archive holds one tile format: pass --format mvt or --format mlt");
         }
         if let Some(dir) = b.out.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir)?;
         }
-        Some(Mutex::new(PmtilesWriter::new(formats[0])))
+        let (spool, file) = Spool::create(&b.out)?;
+        Some((PmtilesWriter::with_spool(formats[0], file), spool))
     } else {
         prepare_out(&b.out, b.minzoom, b.maxzoom)?;
         None
@@ -238,33 +325,30 @@ fn build(b: Build) -> Result<()> {
     println!("zoom  format  tiles  empty   mean KB  mean gz KB  p95 gz KB  max gz KB  vertices/tile  time");
     let mut zoom_stats = Vec::new();
     for z in b.minzoom..=b.maxzoom {
-        let mut ids: Vec<TileId> = areas
-            .iter()
-            .flat_map(|a| {
-                let (x0, y0, x1, y1) = tile_range(a, z);
-                (y0..=y1).flat_map(move |y| (x0..=x1).map(move |x| TileId { z, x, y }))
-            })
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        // Neighbours follow each other along the Hilbert curve, so they share cached DEM tiles.
-        ids.sort_unstable_by_key(|&id| pmtiles::tile_id(id));
+        let ranges = areas.iter().map(|a| tile_range(a, z)).collect();
+        let mut ids = tiles_in(ranges, z);
+        let mut sizes: Vec<Sizes> = formats.iter().map(|_| Sizes::default()).collect();
+        let mut empty = 0usize;
         let t0 = Instant::now();
-        // Each tile is built once and encoded in every format.
-        let results: Vec<Option<Vec<Made>>> = ids
-            .par_iter()
-            .map(|&id| -> Result<Option<Vec<Made>>> {
-                let Some(levels) = render_levels(dem.as_ref(), id, &config) else {
-                    return Ok(None);
-                };
-                let mut made = Vec::new();
-                for &format in &formats {
-                    let t = levels.encode(format);
-                    let gz = pmtiles::gzip(&t.bytes);
-                    made.push((id, t.bytes.len(), gz.len(), t.vertices));
-                    match &writer {
-                        Some(w) => w.lock().expect("writer lock").add_gzipped(id, gz),
-                        None => {
+        loop {
+            let batch: Vec<TileId> = ids.by_ref().take(BATCH).collect();
+            if batch.is_empty() {
+                break;
+            }
+            // Each tile is built once and encoded in every format.
+            let results: Vec<Option<Vec<Made>>> = batch
+                .par_iter()
+                .map(|&id| -> Result<Option<Vec<Made>>> {
+                    let Some(levels) = render_levels(dem.as_ref(), id, &config) else {
+                        return Ok(None);
+                    };
+                    let mut made = Vec::new();
+                    for &format in &formats {
+                        let t = levels.encode(format);
+                        let mut gzipped = pmtiles::gzip(&t.bytes);
+                        let gzip_bytes = gzipped.len();
+                        if archive.is_none() {
+                            gzipped = Vec::new();
                             let dir = b.out.join(format!("{}/{}", id.z, id.x));
                             std::fs::create_dir_all(&dir)?;
                             std::fs::write(
@@ -272,51 +356,62 @@ fn build(b: Build) -> Result<()> {
                                 &t.bytes,
                             )?;
                         }
+                        made.push(Made {
+                            bytes: t.bytes.len(),
+                            gzip_bytes,
+                            vertices: t.vertices,
+                            gzipped,
+                        });
+                    }
+                    Ok(Some(made))
+                })
+                .collect::<Result<_>>()?;
+            for (&id, made) in batch.iter().zip(&results) {
+                let Some(made) = made else {
+                    empty += 1;
+                    continue;
+                };
+                for (made, sizes) in made.iter().zip(&mut sizes) {
+                    sizes.add(id, made, b.budget_kb);
+                    if let Some((writer, _)) = &mut archive {
+                        writer
+                            .add_gzipped(id, &made.gzipped)
+                            .context("writing tile data")?;
                     }
                 }
-                Ok(Some(made))
-            })
-            .collect::<Result<_>>()?;
+            }
+        }
         let secs = t0.elapsed().as_secs_f64();
-        let results: Vec<Vec<Made>> = results.into_iter().flatten().collect();
-        for (fi, &format) in formats.iter().enumerate() {
-            let made: Vec<Made> = results.iter().map(|r| r[fi]).collect();
-            let mut gz: Vec<usize> = made.iter().map(|m| m.2).collect();
-            gz.sort_unstable();
-            let n = made.len().max(1) as f64;
-            let mean_raw = made.iter().map(|m| m.1).sum::<usize>() as f64 / n / 1024.0;
-            let mean_gz = gz.iter().sum::<usize>() as f64 / n / 1024.0;
-            let verts = made.iter().map(|m| m.3).sum::<usize>() as f64 / n;
-            let largest = made.iter().max_by_key(|m| m.2);
+        for (fi, (&format, made)) in formats.iter().zip(&mut sizes).enumerate() {
+            made.gzip.sort_unstable();
+            let count = made.gzip.len();
+            let n = count.max(1) as f64;
+            let mean_raw = made.bytes as f64 / n / 1024.0;
+            let mean_gz = made.gzip.iter().map(|&g| u64::from(g)).sum::<u64>() as f64 / n / 1024.0;
+            let verts = made.vertices as f64 / n;
             println!(
-                "{z:>4}  {:>6}  {:>5}  {:>5}  {mean_raw:>8.1}  {mean_gz:>10.1}  {:>9.1}  {:>9.1}  {verts:>13.0}  {}",
+                "{z:>4}  {:>6}  {count:>5}  {empty:>5}  {mean_raw:>8.1}  {mean_gz:>10.1}  {:>9.1}  {:>9.1}  {verts:>13.0}  {}",
                 format.extension(),
-                made.len(),
-                ids.len() - made.len(),
-                percentile(&gz, 0.95) as f64 / 1024.0,
-                percentile(&gz, 1.0) as f64 / 1024.0,
+                f64::from(percentile(&made.gzip, 0.95)) / 1024.0,
+                f64::from(percentile(&made.gzip, 1.0)) / 1024.0,
                 if fi == 0 { format!("{secs:.1}s") } else { String::new() }
             );
-            let over: Vec<_> = made
-                .iter()
-                .filter(|m| m.2 as f64 / 1024.0 > b.budget_kb)
-                .collect();
-            if !over.is_empty() {
+            if let Some(first) = made.first_over {
                 println!(
                     "      {} {} tiles over {} KB gzipped, e.g. {}/{}/{}",
-                    over.len(),
+                    made.over_budget,
                     format.extension(),
                     b.budget_kb,
-                    over[0].0.z,
-                    over[0].0.x,
-                    over[0].0.y
+                    first.z,
+                    first.x,
+                    first.y
                 );
             }
             zoom_stats.push(json!({
-                "zoom": z, "format": format.extension(), "tiles": made.len(), "empty": ids.len() - made.len(),
+                "zoom": z, "format": format.extension(), "tiles": count, "empty": empty,
                 "mean_bytes": (mean_raw * 1024.0).round(), "mean_gzip_bytes": (mean_gz * 1024.0).round(),
-                "p95_gzip_bytes": percentile(&gz, 0.95), "max_gzip_bytes": percentile(&gz, 1.0),
-                "largest": largest.map(|m| format!("{}/{}/{}", m.0.z, m.0.x, m.0.y)),
+                "p95_gzip_bytes": percentile(&made.gzip, 0.95), "max_gzip_bytes": percentile(&made.gzip, 1.0),
+                "largest": made.largest.map(|(_, t)| format!("{}/{}/{}", t.z, t.x, t.y)),
                 "mean_vertices": verts.round(),
             }));
         }
@@ -331,8 +426,7 @@ fn build(b: Build) -> Result<()> {
     ];
     let stats = json!({ "dem": b.dem, "config": config, "zooms": zoom_stats });
 
-    if let Some(writer) = writer {
-        let writer = writer.into_inner().expect("writer lock");
+    if let Some((writer, _spool)) = archive {
         if writer.is_empty() {
             bail!("no tiles to write: the areas have no relief in this DEM");
         }
@@ -411,4 +505,31 @@ fn prepare_out(out: &Path, minzoom: u8, maxzoom: u8) -> Result<()> {
     }
     std::fs::create_dir_all(out)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tiles_in_follows_the_hilbert_curve_without_repeats() {
+        // Two overlapping ranges, one apart, and one touching the edge of the world.
+        let ranges = vec![
+            (3, 5, 9, 11),
+            (8, 10, 14, 12),
+            (40, 2, 41, 2),
+            (60, 63, 63, 63),
+        ];
+        let mut expected: Vec<TileId> = (0..64)
+            .flat_map(|x| (0..64).map(move |y| TileId { z: 6, x, y }))
+            .filter(|t| {
+                ranges
+                    .iter()
+                    .any(|&(x0, y0, x1, y1)| (x0..=x1).contains(&t.x) && (y0..=y1).contains(&t.y))
+            })
+            .collect();
+        expected.sort_by_key(|&t| pmtiles::tile_id(t));
+        assert!(tiles_in(ranges, 6).eq(expected));
+        assert_eq!(tiles_in(vec![(0, 0, 0, 0)], 0).count(), 1);
+    }
 }

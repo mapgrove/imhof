@@ -101,6 +101,7 @@ fn builds_a_pmtiles_archive() {
     assert_eq!(&bytes[..8], b"PMTiles\x03");
     assert_eq!(bytes[99], 6, "tile type is MLT");
     assert!(dir.0.join("a.stats.json").exists());
+    assert!(!dir.0.join("a.pmtiles.part").exists());
 }
 
 #[test]
@@ -208,4 +209,26 @@ fn an_empty_dem_folder_is_an_error() {
     let dem = format!("--dem=terrarium:{}@12", dir.0.display());
     let err = fails(&["build", &dem, AREA, "-o", &dir.path("tiles")]);
     assert!(err.contains("no {x}/{y}.png tiles"), "{err}");
+}
+
+#[test]
+fn a_failed_archive_leaves_no_files() {
+    let dir = Folder::new("failed");
+    let root = dir.0.join("dem");
+    put_dem_tile(&root, 10, 870, 395);
+    let dem = format!("--dem=terrarium:{}@10", root.display());
+    let out = dir.path("a.pmtiles");
+    // An area without DEM tiles.
+    let err = fails(&[
+        "build",
+        &dem,
+        "--bbox=10,10,11,11",
+        "--minzoom=10",
+        "--maxzoom=10",
+        "-o",
+        &out,
+    ]);
+    assert!(err.contains("no tiles to write"), "{err}");
+    assert!(files(dir.0.to_str().unwrap(), "part").is_empty());
+    assert!(files(dir.0.to_str().unwrap(), "pmtiles").is_empty());
 }
