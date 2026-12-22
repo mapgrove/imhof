@@ -1,0 +1,409 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>imhof preview</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.24.2/dist/maplibre-gl.css">
+<style>
+:root{--ink:#14211a;--mute:#5a6b60;--rule:#d7e0d8;--acc:#2c6a4c;--bad:#9b2c1f}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;color:var(--ink);display:grid;grid-template-columns:minmax(0,1fr) 390px;height:100vh}
+@media(max-width:760px){body{grid-template-columns:minmax(0,1fr);grid-template-rows:55vh auto;height:auto}}
+.stage{position:relative;min-height:320px}
+#map{position:absolute;inset:0}
+#error{position:absolute;left:50px;right:50px;top:10px;padding:8px 12px;background:#fff;border-left:4px solid var(--bad);color:var(--bad);font-size:14px;border-radius:4px;overflow-wrap:anywhere}
+aside{padding:18px 18px 24px;overflow:auto;border-left:1px solid var(--rule);background:#f7faf6}
+h1{font-size:22px;margin:0}
+h2{font-size:14px;margin:20px 0 8px}
+p{margin:0 0 8px}
+.note{font-size:13px;color:var(--mute);overflow-wrap:anywhere}
+select,button,input[type=number]{font:inherit;font-size:14px;border:1px solid var(--rule);border-radius:6px;background:#fff;color:var(--ink)}
+select{min-height:36px;padding:0 8px;width:100%}
+button{min-height:36px;padding:0 12px;cursor:pointer}
+button.main{background:var(--acc);border-color:var(--acc);color:#fff}
+input[type=range]{width:100%;accent-color:var(--acc)}
+:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+.line{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.line select{flex:1}
+.line input[type=number]{width:58px;min-height:36px;padding:0 6px}
+.ctl{display:grid;grid-template-columns:104px minmax(0,1fr) 66px 24px;gap:8px;align-items:center;min-height:34px;font-size:14px}
+.ctl input[type=number]{width:100%;min-height:30px;padding:0 4px;font-variant-numeric:tabular-nums}
+.ctl button{min-height:24px;width:24px;padding:0;line-height:1;color:var(--mute)}
+.ctl.set label{font-weight:600}
+.check{display:flex;gap:8px;align-items:center;min-height:32px;font-size:14px}
+table{width:100%;border-collapse:collapse;font-size:13px;font-variant-numeric:tabular-nums}
+td{padding:4px 0;border-bottom:1px solid var(--rule)}
+td:last-child{text-align:right}
+textarea{width:100%;height:190px;font:12.5px/1.45 ui-monospace,Menlo,monospace;padding:8px;border:1px solid var(--rule);border-radius:6px;resize:vertical}
+textarea[aria-invalid=true]{border-color:var(--bad)}
+#jsonError{color:var(--bad);font-size:13px;min-height:20px}
+.ed-row{display:grid;grid-template-columns:auto minmax(0,1fr);gap:10px;align-items:center;margin:8px 0;font-size:14px}
+.ed-grid{display:grid;grid-template-columns:auto minmax(0,1fr) minmax(0,1fr);gap:6px 10px;align-items:center;margin:10px 0;font-size:14px}
+.ed-h{font-size:12.5px;color:var(--mute)}
+.editor>label{display:flex;gap:8px;align-items:center;font-size:14px}
+.editor input[type=color]{width:100%;height:32px;padding:0 2px;border:1px solid var(--rule);border-radius:6px;background:#fff}
+.ed-actions{display:flex;gap:10px;align-items:center}
+.ed-msg{font-size:13px;color:var(--acc)}
+</style>
+</head>
+<body>
+<div class="stage"><div id="map"></div><div id="error" role="alert" hidden></div></div>
+<aside>
+  <h1>imhof preview</h1>
+  <p class="note" id="about"></p>
+
+  <h2>Settings for</h2>
+  <div class="line"><select id="scope" aria-label="Zooms these settings apply to"></select><button type="button" id="remove" hidden>Remove</button></div>
+  <div class="line" style="margin-top:8px">
+    <span class="note">Zooms</span><input type="number" id="from" min="0" max="24" aria-label="From zoom">
+    <span class="note">to</span><input type="number" id="to" min="0" max="24" aria-label="To zoom">
+    <button type="button" id="add">Set apart</button>
+  </div>
+  <p class="note" id="scopeNote" style="margin-top:8px"></p>
+  <div id="controls"></div>
+
+  <h2>Shadow levels <span class="note" id="flat"></span></h2>
+  <div id="shadow"></div>
+  <h2>Highlight levels</h2>
+  <div id="highlight"></div>
+
+  <h2>Tiles on screen</h2>
+  <table><tbody id="sizes"></tbody></table>
+
+  <h2>Show</h2>
+  <div class="check"><input type="checkbox" id="outline"><label for="outline">Level outlines</label></div>
+  <div class="check"><input type="checkbox" id="bounds"><label for="bounds">Tile boundaries</label></div>
+
+  <h2>Colour</h2>
+  <p class="note">Colours belong to the map style, not to the tiles.</p>
+  <div class="editor" id="editor"></div>
+
+  <h2><label for="json">Config file</label></h2>
+  <textarea id="json" spellcheck="false" autocomplete="off"></textarea>
+  <div id="jsonError" role="status"></div>
+  <div class="line"><button type="button" class="main" id="save">Download style.json</button><button type="button" id="reset">Start over</button></div>
+  <p class="note" id="command" style="margin-top:10px"></p>
+</aside>
+
+<script src="https://unpkg.com/maplibre-gl@5.24.2/dist/maplibre-gl.js"></script>
+<script src="editor.js"></script>
+<script>
+(async () => {
+const $ = id => document.getElementById(id);
+// imhof keeps 32-bit numbers: 0.8 arrives as 0.800000011920929. Unset overrides arrive as null.
+const tidy = (key, v) => (typeof v === 'number' ? +v.toPrecision(6) : v);
+const info = JSON.parse(await (await fetch('info')).text());
+for (const c of ['config', 'defaults']) {
+  info[c] = JSON.parse(JSON.stringify(info[c], tidy));
+  for (const o of Object.values(info[c].zooms)) for (const k in o) if (o[k] === null) delete o[k];
+}
+const clone = v => JSON.parse(JSON.stringify(v));
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+// The config in full; `zooms` holds what differs per zoom range.
+let config = clone(info.config);
+let scope = '';
+
+// ---- Controls ----
+const CONTROLS = [
+  ['z_factor', 'Exaggeration', 0.2, 40, 0.1, 'log'],
+  ['azimuth', 'Light from', 0, 360, 1],
+  ['altitude', 'Light height', 5, 85, 1],
+  ['blur', 'Blur', 0, 8, 0.1],
+  ['simplify', 'Simplify', 0, 5, 0.1],
+  ['min_area', 'Smallest shape', 0, 80, 1],
+  ['smooth', 'Round corners', 0, 3, 1],
+];
+const target = () => (scope ? config.zooms[scope] : config);
+const value = key => target()[key] ?? config[key];
+const overridden = key => scope !== '' && target()[key] != null;
+const round = v => +v.toFixed(3);
+
+function control({ label, min, max, step, log, get, set, clear, isSet, clearLabel }) {
+  const id = 'c' + Math.random().toString(36).slice(2);
+  const row = document.createElement('div');
+  row.className = 'ctl';
+  row.innerHTML = `<label for="${id}"></label><input type="range" id="${id}"><input type="number"><button type="button">×</button>`;
+  const [name, slider, number, button] = row.children;
+  name.textContent = label;
+  number.setAttribute('aria-label', label);
+  const to = v => (log ? Math.log(Math.max(v, min)) : v);
+  Object.assign(slider, { min: to(min), max: to(max), step: log ? 0.01 : step });
+  Object.assign(number, { step });
+  button.title = clearLabel;
+  button.setAttribute('aria-label', `${clearLabel}: ${label}`);
+  const show = () => {
+    if (document.activeElement !== number) number.value = round(get());
+    slider.value = to(get());
+    slider.setAttribute('aria-valuetext', round(get()));
+    row.classList.toggle('set', isSet());
+    button.style.visibility = clear && (isSet() || !scope) ? 'visible' : 'hidden';
+  };
+  slider.addEventListener('input', () => {
+    const v = log ? Math.exp(+slider.value) : +slider.value;
+    set(round(Math.round(v / step) * step));
+    changed();
+  });
+  number.addEventListener('input', () => {
+    if (number.value === '' || !Number.isFinite(+number.value)) return;
+    set(+number.value);
+    changed();
+  });
+  number.addEventListener('blur', show);
+  button.addEventListener('click', () => { clear(); draw(); changed(); });
+  row.show = show;
+  show();
+  return row;
+}
+
+let rows = [];
+function draw() {
+  rows = CONTROLS.map(([key, label, min, max, step, log]) => {
+    const row = control({
+      label, min, max, step, log,
+      get: () => value(key),
+      set: v => { target()[key] = v; },
+      isSet: () => overridden(key),
+      clear: scope ? () => { delete target()[key]; } : null,
+      clearLabel: 'Use the setting for all zooms',
+    });
+    return row;
+  });
+  $('controls').replaceChildren(...rows);
+  for (const cls of ['shadow', 'highlight']) {
+    const list = value(cls);
+    const levels = list.map((_, i) => control({
+      label: `Level ${i}`, min: 0, max: 1, step: 0.01,
+      get: () => value(cls)[i] ?? 0,
+      set: v => { const next = [...value(cls)]; next[i] = v; target()[cls] = next; },
+      isSet: () => overridden(cls),
+      clear: () => { target()[cls] = value(cls).filter((_, k) => k !== i); },
+      clearLabel: 'Remove this level',
+    }));
+    const add = document.createElement('button');
+    add.type = 'button';
+    add.textContent = 'Add level';
+    add.disabled = list.length >= 6;
+    add.addEventListener('click', () => {
+      const flat = Math.sin(value('altitude') * Math.PI / 180);
+      const last = list.at(-1) ?? flat;
+      const next = cls === 'shadow' ? last * 0.75 : last + (1 - last) * 0.4;
+      target()[cls] = [...list, round(+next.toFixed(2))];
+      draw();
+      changed();
+    });
+    const line = document.createElement('div');
+    line.className = 'line';
+    line.append(add);
+    if (overridden(cls)) {
+      const inherit = document.createElement('button');
+      inherit.type = 'button';
+      inherit.textContent = 'Same as all zooms';
+      inherit.addEventListener('click', () => { delete target()[cls]; draw(); changed(); });
+      line.append(inherit);
+    }
+    $(cls).replaceChildren(...levels, line);
+    rows.push(...levels);
+  }
+  const keys = Object.keys(config.zooms);
+  $('scope').replaceChildren(...['', ...keys].map(k => new Option(k ? `Zoom ${k}` : 'All zooms', k, false, k === scope)));
+  $('remove').hidden = !scope;
+  note();
+}
+
+const inRange = (key, z) => { const [a, b = a] = key.split('-').map(Number); return z >= a && z <= b; };
+function note() {
+  $('flat').textContent = `(flat ground is ${Math.sin(value('altitude') * Math.PI / 180).toFixed(2)})`;
+  const z = tileZoom();
+  const here = Object.keys(config.zooms).filter(k => inRange(k, z));
+  let text = `The map shows zoom ${z}.`;
+  if (scope && !inRange(scope, z)) text += ` Go to zoom ${scope} to see these settings.`;
+  if (!scope && here.length) text += ` Zoom ${here.join(' and ')} has settings of its own, which win here.`;
+  $('scopeNote').textContent = text;
+}
+
+$('scope').addEventListener('change', e => { scope = e.target.value; draw(); });
+$('remove').addEventListener('click', () => { delete config.zooms[scope]; scope = ''; draw(); changed(); });
+$('add').addEventListener('click', () => {
+  const [a, b] = [+$('from').value, +$('to').value].sort((x, y) => x - y);
+  if (![a, b].every(z => Number.isInteger(z) && z >= 0 && z <= 24)) return;
+  scope = a === b ? String(a) : `${a}-${b}`;
+  config.zooms[scope] ??= {};
+  draw();
+  changed();
+});
+
+// ---- The config file: only what differs from the defaults ----
+function file() {
+  const out = {};
+  for (const [k, v] of Object.entries(config)) {
+    if (k !== 'zooms' && !same(v, info.defaults[k])) out[k] = v;
+  }
+  const zooms = Object.fromEntries(Object.entries(config.zooms)
+    .map(([k, o]) => [k, Object.fromEntries(Object.entries(o).filter(([, v]) => v != null))])
+    .filter(([, o]) => Object.keys(o).length));
+  if (Object.keys(zooms).length) out.zooms = zooms;
+  return JSON.stringify(out, null, 2);
+}
+function jsonError(text) {
+  $('jsonError').textContent = text;
+  $('json').setAttribute('aria-invalid', String(Boolean(text)));
+}
+$('json').addEventListener('input', () => {
+  let typed;
+  try { typed = JSON.parse($('json').value); } catch (e) { return jsonError(e.message); }
+  if (typeof typed !== 'object' || !typed || Array.isArray(typed)) return jsonError('This must be a JSON object');
+  const unknown = Object.keys(typed).find(k => !(k in info.defaults));
+  if (unknown) return jsonError(`There is no setting "${unknown}"`);
+  for (const [k, d] of Object.entries(info.defaults)) {
+    const v = typed[k];
+    if (v !== undefined && (v === null ? k !== 'sea_level' : Array.isArray(v) !== Array.isArray(d) || typeof v !== typeof d)) {
+      return jsonError(`"${k}" has the wrong type`);
+    }
+  }
+  if (Object.values(typed.zooms ?? {}).some(o => typeof o !== 'object' || !o)) return jsonError('Every zoom range needs an object');
+  jsonError('');
+  config = { ...clone(info.defaults), ...typed };
+  if (!(scope in config.zooms)) scope = '';
+  draw();
+  changed();
+});
+$('save').addEventListener('click', () => {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([file() + '\n'], { type: 'application/json' }));
+  a.download = 'style.json';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+});
+$('reset').addEventListener('click', () => { config = clone(info.config); scope = ''; jsonError(''); draw(); changed(); });
+
+// ---- Tiles: the page fetches them itself, to send the config along ----
+const GONE = 'The imhof server does not answer. Start it again, then reload this page.';
+let version = 0;
+let body = JSON.stringify(config);
+const sizes = new Map(); // "z/x/y" -> { version, gzip, vertices }
+function error(text) { $('error').hidden = !text; $('error').textContent = text; }
+maplibregl.addProtocol('imhof', async ({ url }, abort) => {
+  const id = url.match(/\d+\/\d+\/\d+/)[0];
+  const asked = version;
+  let r;
+  try {
+    r = await fetch('tiles/' + id, { method: 'POST', body, signal: abort.signal });
+  } catch (e) {
+    if (e.name !== 'AbortError') error(GONE);
+    throw e;
+  }
+  if (!r.ok) {
+    const text = await r.text();
+    if (asked === version) error(text);
+    throw new Error(text);
+  }
+  const data = await r.arrayBuffer();
+  if (asked === version) {
+    error('');
+    sizes.set(id, { version, gzip: +r.headers.get('x-gzip-bytes') || 0, vertices: +r.headers.get('x-vertices') || 0 });
+    drawSizes();
+  }
+  return { data };
+});
+
+const tiles = () => [`imhof://{z}/{x}/{y}?${version}`];
+const view = info.bounds
+  ? { bounds: info.bounds, fitBoundsOptions: { padding: 20 } }
+  : { center: [128.47, 37.93], zoom: 11 };
+const fill = (id, cls) => ({ id, type: 'fill', source: 'imhof', 'source-layer': config.layer, filter: ['==', ['get', 'class'], cls] });
+const map = new maplibregl.Map({
+  container: 'map', hash: true, ...view,
+  style: {
+    version: 8,
+    sources: { imhof: { type: 'vector', tiles: tiles(), minzoom: info.minzoom, maxzoom: info.maxzoom, attribution: info.attribution ?? '' } },
+    layers: [
+      { id: 'bg', type: 'background', paint: { 'background-color': '#a6dc9e' } },
+      fill('shadow', 'shadow'), fill('highlight', 'highlight'),
+      { id: 'outline', type: 'line', source: 'imhof', 'source-layer': config.layer, layout: { visibility: 'none' },
+        paint: { 'line-color': ['match', ['get', 'class'], 'shadow', '#7a1f3d', '#1f4f7a'], 'line-width': 0.6 } },
+    ],
+  },
+});
+map.addControl(new maplibregl.NavigationControl(), 'top-left');
+// Vector tiles are 512 screen pixels wide, so the map shows the tiles of its zoom rounded down.
+function tileZoom() { return Math.max(info.minzoom, Math.min(info.maxzoom, Math.floor(map.getZoom()))); }
+
+const levels = () => ({ shadow: valueAt('shadow').length, highlight: valueAt('highlight').length });
+function valueAt(key) {
+  const z = tileZoom();
+  // imhof reads zoom ranges in the order of their names; the last one wins.
+  const own = Object.keys(config.zooms).sort().filter(k => inRange(k, z) && config.zooms[k][key] != null);
+  return own.length ? config.zooms[own.at(-1)][key] : config[key];
+}
+const editor = imhofEditor({ root: $('editor'), maps: [map], levels, storageKey: 'imhof-colours-serve',
+  ids: { shadow: 'shadow', highlight: 'highlight', background: 'bg' } });
+
+function drawSizes() {
+  const z = tileZoom();
+  const now = [...sizes].filter(([id, s]) => s.version === version && +id.split('/')[0] === z && s.gzip).map(([, s]) => s);
+  const mean = key => now.reduce((n, s) => n + s[key], 0) / (now.length || 1);
+  const kb = n => (n / 1024).toFixed(1) + ' KB';
+  const line = (a, b) => `<tr><td>${a}</td><td>${now.length ? b : '–'}</td></tr>`;
+  $('sizes').innerHTML = line(`Mean size at zoom ${z}, gzipped`, kb(mean('gzip')))
+    + line('Largest', kb(Math.max(0, ...now.map(s => s.gzip))))
+    + line('Mean vertices', Math.round(mean('vertices')).toLocaleString('en'));
+}
+
+// ---- Redraw once a slider rests for 60 ms ----
+let timer;
+function changed() {
+  rows.forEach(r => r.show());
+  if (document.activeElement !== $('json')) $('json').value = file();
+  note();
+  clearTimeout(timer);
+  timer = setTimeout(reload, 60);
+}
+async function reload() {
+  if (!map.getSource('imhof')) return map.once('load', reload);
+  const next = JSON.stringify(config);
+  // A config imhof refuses leaves the map as it was.
+  let r;
+  try { r = await fetch('check', { method: 'POST', body: next }); } catch { return error(GONE); }
+  if (next !== JSON.stringify(config)) return;
+  jsonError(r.ok ? '' : await r.text());
+  if (!r.ok || next === body) return;
+  error('');
+  body = next;
+  version += 1;
+  sizes.clear();
+  map.getSource('imhof').setTiles(tiles());
+  editor.apply();
+  drawSizes();
+}
+
+map.on('load', () => {
+  editor.apply();
+  $('bounds').addEventListener('change', e => { map.showTileBoundaries = e.target.checked; });
+  $('outline').addEventListener('change', e => map.setLayoutProperty('outline', 'visibility', e.target.checked ? 'visible' : 'none'));
+});
+let shown;
+map.on('zoom', () => {
+  if (tileZoom() === shown) return;
+  shown = tileZoom();
+  note();
+  drawSizes();
+  editor.apply();
+});
+map.on('idle', async () => {
+  const text = await fetch('failure').then(r => r.text()).catch(() => '');
+  if (text) error(`Shown as sea level: ${text}`);
+});
+
+$('about').textContent = `imhof ${info.imhof}, elevations from ${info.dem}`;
+$('command').textContent = `Then: imhof build --dem ${info.dem} --config style.json --bbox … -o tiles`;
+$('from').value = $('to').value = tileZoom();
+$('json').value = file();
+draw();
+drawSizes();
+})();
+</script>
+</body>
+</html>

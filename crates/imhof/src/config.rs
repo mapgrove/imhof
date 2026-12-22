@@ -49,6 +49,38 @@ pub struct Style {
     pub layer: String,
 }
 
+impl Style {
+    /// Rejects values that make no sense or would take forever.
+    fn validate(&self) -> Result<(), String> {
+        let within = |name: &str, v: f32, lo: f32, hi: f32| {
+            if (lo..=hi).contains(&v) {
+                Ok(())
+            } else {
+                Err(format!("{name} is {v}; it must be {lo} to {hi}"))
+            }
+        };
+        within("azimuth", self.azimuth, -360.0, 360.0)?;
+        within("altitude", self.altitude, 0.0, 90.0)?;
+        within("z_factor", self.z_factor, 0.0, 1000.0)?;
+        within("blur", self.blur, 0.0, 50.0)?;
+        within("simplify", self.simplify, 0.0, 50.0)?;
+        within("min_area", self.min_area, 0.0, 65536.0)?;
+        within("smooth", f32::from(self.smooth), 0.0, 5.0)?;
+        within("extent", self.extent as f32, 64.0, 32768.0)?;
+        within("buffer", self.buffer as f32, 0.0, 128.0)?;
+        for (name, levels) in [("shadow", &self.shadow), ("highlight", &self.highlight)] {
+            if levels.len() > 16 {
+                return Err(format!(
+                    "{name} has {} levels; 16 is the most",
+                    levels.len()
+                ));
+            }
+            levels.iter().try_for_each(|&t| within(name, t, 0.0, 1.0))?;
+        }
+        Ok(())
+    }
+}
+
 impl Default for Style {
     fn default() -> Self {
         Self {
@@ -117,13 +149,18 @@ fn parse_range(key: &str) -> Option<(u8, u8)> {
 }
 
 impl Config {
-    /// Checks every zoom key, so a typo fails before a build starts.
+    /// Checks zoom keys and values, so a typo fails before a build starts.
     pub fn validate(&self) -> Result<(), String> {
         for key in self.zooms.keys() {
             parse_range(key)
                 .ok_or_else(|| format!("zoom key {key:?} is not a zoom or a range like \"0-9\""))?;
         }
-        Ok(())
+        self.style.validate()?;
+        (0..=24).try_for_each(|z| {
+            self.style_for(z)
+                .validate()
+                .map_err(|e| format!("at zoom {z}, {e}"))
+        })
     }
 
     /// The style for `zoom`, with thresholds sorted from broadest to narrowest.
@@ -177,6 +214,16 @@ mod tests {
     #[test]
     fn unknown_override_field_is_an_error() {
         assert!(serde_json::from_str::<Config>(r#"{"zooms":{"3":{"blurr":1}}}"#).is_err());
+    }
+
+    #[test]
+    fn senseless_values_fail_validation() {
+        let check = |json| serde_json::from_str::<Config>(json).unwrap().validate();
+        assert_eq!(check(r#"{"z_factor":30,"shadow":[]}"#), Ok(()));
+        let err = check(r#"{"smooth":200}"#).unwrap_err();
+        assert!(err.contains("smooth is 200"), "{err}");
+        let err = check(r#"{"zooms":{"3":{"extent":0}}}"#).unwrap_err();
+        assert!(err.contains("at zoom 3, extent is 0"), "{err}");
     }
 
     #[test]

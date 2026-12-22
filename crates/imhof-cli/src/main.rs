@@ -1,5 +1,6 @@
 mod journal;
 mod progress;
+mod serve;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -33,6 +34,8 @@ enum Cmd {
     /// Store the DEM averaged for every zoom below its own, so builds at low zooms start fast.
     /// `build` picks the result up by itself.
     Overviews(Overviews),
+    /// Show the hillshade on a map in the browser, with controls that redraw it at once.
+    Serve(serve::Serve),
     /// Print the default style as JSON, to copy into a config file.
     Config,
 }
@@ -231,6 +234,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Cmd::Build(b) => build(b),
+        Cmd::Serve(s) => serve::serve(s),
         Cmd::Overviews(o) => overviews(o),
     }
 }
@@ -240,10 +244,14 @@ struct Source {
     /// Tells its tiles apart from other tiles under the same name.
     fingerprint: u64,
     attribution: Option<String>,
+    /// The lowest zoom that takes no reading of large parts of the DEM for one tile.
+    lowest: u8,
+    /// Where the data is: west, south, east, north. `None` when it is everywhere.
+    bounds: Option<[f64; 4]>,
 }
 
-/// The elevation source for a build from `minzoom` up.
-fn source(spec: &str, cache_mb: usize, minzoom: u8) -> Result<Source> {
+/// The elevation source, for a build from `minzoom` up if that is known.
+fn source(spec: &str, cache_mb: usize, minzoom: Option<u8>) -> Result<Source> {
     if let Some(rest) = spec.strip_prefix("synthetic") {
         let seed = rest
             .strip_prefix(':')
@@ -255,6 +263,8 @@ fn source(spec: &str, cache_mb: usize, minzoom: u8) -> Result<Source> {
             dem: Box::new(Synthetic::new(seed)),
             fingerprint: 0,
             attribution: None,
+            lowest: 0,
+            bounds: None,
         });
     }
     if let Some(rest) = spec.strip_prefix("pmtiles:") {
@@ -262,12 +272,14 @@ fn source(spec: &str, cache_mb: usize, minzoom: u8) -> Result<Source> {
     }
     if spec.starts_with("terrarium:") {
         let mut dem = terrarium(spec, cache_mb)?;
-        if minzoom < dem.zoom() {
+        let mut lowest = dem.zoom().saturating_sub(4);
+        if minzoom.is_none_or(|z| z < dem.zoom()) {
             let dir = dem.overview_dir();
             match dem.overview_state() {
                 OverviewState::Ready => {
                     println!("reading overviews from {}", dir.display());
                     dem = dem.with_stored_overviews();
+                    lowest = 0;
                 }
                 OverviewState::Outdated => bail!(
                     "the overviews in {} are unfinished or do not match the DEM tiles: run \
@@ -279,9 +291,11 @@ fn source(spec: &str, cache_mb: usize, minzoom: u8) -> Result<Source> {
         }
         let fingerprint = dem.fingerprint();
         return Ok(Source {
-            dem: Box::new(dem),
             fingerprint,
             attribution: None,
+            lowest,
+            bounds: Some(folder_bounds(&dem)),
+            dem: Box::new(dem),
         });
     }
     bail!(
@@ -289,7 +303,35 @@ fn source(spec: &str, cache_mb: usize, minzoom: u8) -> Result<Source> {
     )
 }
 
-fn pmtiles_source(spec: &str, cache_mb: usize, minzoom: u8) -> Result<Source> {
+/// Around all tiles, or around one in the middle when they lie far apart.
+fn folder_bounds(dem: &TerrariumDir) -> [f64; 4] {
+    let z = dem.zoom();
+    let tiles: Vec<TileId> = dem.tiles(z).collect();
+    let mut area = [u32::MAX, u32::MAX, 0, 0];
+    for t in &tiles {
+        area = [
+            area[0].min(t.x),
+            area[1].min(t.y),
+            area[2].max(t.x),
+            area[3].max(t.y),
+        ];
+    }
+    let [x0, y0, x1, y1] = area.map(u64::from);
+    if (x1 - x0 + 1) * (y1 - y0 + 1) > 4 * tiles.len() as u64 {
+        let t = tiles[tiles.len() / 2];
+        area = [t.x, t.y, t.x, t.y];
+    }
+    let lon = |x: u32| f64::from(x) / f64::from(1u32 << z) * 360.0 - 180.0;
+    let lat = |y: u32| TileId { z, x: 0, y }.lat_at(0.0);
+    [
+        lon(area[0]),
+        lat(area[3] + 1),
+        lon(area[2] + 1),
+        lat(area[1]),
+    ]
+}
+
+fn pmtiles_source(spec: &str, cache_mb: usize, minzoom: Option<u8>) -> Result<Source> {
     // An @ may also be part of the file name.
     let (file, cap) = match spec.rsplit_once('@').map(|(f, z)| (f, z.parse::<u8>())) {
         Some((file, Ok(zoom))) => (file, Some(zoom)),
@@ -299,7 +341,7 @@ fn pmtiles_source(spec: &str, cache_mb: usize, minzoom: u8) -> Result<Source> {
         .with_context(|| format!("reading {file}"))?
         .with_cache_bytes(cache_mb << 20);
     let (lowest, highest) = dem.archive().zooms();
-    if minzoom < lowest {
+    if minzoom.is_some_and(|z| z < lowest) {
         bail!("{file} starts at zoom {lowest}: pass --minzoom {lowest} or higher");
     }
     if let Some(zoom) = cap {
@@ -317,6 +359,8 @@ fn pmtiles_source(spec: &str, cache_mb: usize, minzoom: u8) -> Result<Source> {
     Ok(Source {
         fingerprint: dem.archive().fingerprint(),
         attribution: text("attribution").map(str::to_owned),
+        lowest,
+        bounds: Some(dem.archive().bounds()),
         dem: Box::new(dem),
     })
 }
@@ -384,6 +428,17 @@ fn percentile(sorted: &[u32], p: f64) -> u32 {
     sorted[((sorted.len() - 1) as f64 * p).round() as usize]
 }
 
+fn read_config(path: Option<&Path>) -> Result<Config> {
+    let Some(p) = path else {
+        return Ok(Config::default());
+    };
+    let text = std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
+    let config: Config =
+        serde_json::from_str(&text).with_context(|| format!("parsing {}", p.display()))?;
+    config.validate().map_err(anyhow::Error::msg)?;
+    Ok(config)
+}
+
 fn build(b: Build) -> Result<()> {
     let areas: Vec<&[f64]> = b.bbox.chunks(4).collect();
     if !b.bbox.len().is_multiple_of(4) || areas.iter().any(|a| a[0] >= a[2] || a[1] >= a[3]) {
@@ -392,19 +447,13 @@ fn build(b: Build) -> Result<()> {
     if b.minzoom > b.maxzoom || b.maxzoom > 18 {
         bail!("zooms must satisfy minzoom <= maxzoom <= 18");
     }
-    let config: Config = match &b.config {
-        Some(p) => serde_json::from_str(
-            &std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?,
-        )
-        .with_context(|| format!("parsing {}", p.display()))?,
-        None => Config::default(),
-    };
-    config.validate().map_err(anyhow::Error::msg)?;
+    let config = read_config(b.config.as_deref())?;
     let Source {
         dem,
         fingerprint: dem_fingerprint,
         attribution,
-    } = source(&b.dem, b.cache_mb, b.minzoom)?;
+        ..
+    } = source(&b.dem, b.cache_mb, Some(b.minzoom))?;
     let attribution = b.attribution.clone().or(attribution);
     if attribution.is_none() && !b.dem.starts_with("synthetic") {
         eprintln!(
