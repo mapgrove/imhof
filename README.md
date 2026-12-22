@@ -100,6 +100,17 @@ averages in memory, reading the DEM again for each low zoom once the area outgro
 overviews take about a third as many files as the DEM. Run the command again when DEM tiles are added
 or removed (`build` checks this) or replaced (it cannot tell).
 
+The whole world is `--bbox=-180,-85.06,180,85.06`. Slopes average out as you zoom out, so exaggerate
+them more at each lower zoom, for example:
+
+```json
+{ "zooms": { "0-1": { "z_factor": 30 }, "2-3": { "z_factor": 16 }, "4-5": { "z_factor": 8 },
+             "6": { "z_factor": 5 }, "7": { "z_factor": 3.5 } } }
+```
+
+With these settings and the z7 Terrarium tiles (16,384 files, 0.7 GB), zooms 0 to 7 of the world take
+16 seconds on an 8-core laptop, after 10 seconds for the overviews, and give a 22 MB archive.
+
 Decoded DEM tiles share a 512 MB cache; `--cache-mb` changes its size.
 
 ## Output formats
@@ -204,7 +215,8 @@ Over a coloured basemap, a neutral dark shadow and a white highlight at lower op
 ## Pipeline
 
 For each tile:
-1. Read the tile's DEM window plus a margin from its neighbours, so blur and slope have no seams.
+1. Read the tile's DEM window plus a margin from its neighbours, so blur and slope have no seams,
+   and flatten what is below `sea_level`.
 2. Blur the DEM (Gaussian, `blur` pixels).
 3. Compute the hillshade. Flat ground gets `sin(altitude)`.
 4. Extract each threshold with marching squares, interpolating between pixels instead of polygonizing
@@ -233,6 +245,7 @@ For each tile:
 |---|---|---|
 | `azimuth`, `altitude` | 315, 45 | light direction and height, in degrees |
 | `z_factor` | 1 | vertical exaggeration; raise it at low zooms |
+| `sea_level` | 0 | everything below this elevation, in metres, is flat, so the sea floor gets no shading; `null` shades it. Same for all zooms |
 | `shadow`, `highlight` | 4 and 2 levels | shade thresholds in 0–1, one level each |
 | `blur` | 1.0 | DEM blur in pixels; more gives broader, calmer shapes |
 | `simplify` | 0.6 | Douglas–Peucker tolerance in pixels; more gives angular facets and smaller tiles |
@@ -271,6 +284,9 @@ These settings control tile size most:
 
 ## Known limitations
 
+- Land below sea level, such as the shores of the Dead Sea, is flat like the sea: elevation alone does not
+  tell them apart. Set `sea_level` lower, or to `null`, for such areas.
+- The largest build so far is the world at zooms 0 to 7. Higher zooms are not tested at that scale.
 - Very steep terrain, such as Everest at z12, fills large areas with the darkest level. Lower
   `z_factor` or move the shadow thresholds for such areas with a zoom override.
 - Input is Terrarium PNG tiles or the synthetic source. GeoTIFF and Mapbox Terrain-RGB are not read yet.
