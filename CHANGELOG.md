@@ -6,6 +6,23 @@ All notable changes to imhof are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `imhof overviews --dem terrarium:DIR@ZOOM` stores the DEM averaged for every lower zoom in
+  `DIR/ZOOM-overviews`. `imhof build` reads them from there, and stops if DEM tiles were added or
+  removed since. Tiles are the same with or without them.
+- `--cache-mb`: memory for decoded DEM tiles (512 MB by default).
+
+### Changed
+- Low zooms build much faster: each zoom is averaged from the one above it instead of from every DEM
+  pixel. The demo areas at z5-8 take 0.1 s instead of 33 s.
+- Decoded DEM tiles are shared between threads, and tiles are built in Hilbert order so that
+  neighbours reuse them. z14 of the demo areas takes about half the time.
+- Averaged elevations are rounded to 1/256 m, the precision of Terrarium. A few vertices move at
+  zooms below the DEM's; tiles at and above it are unchanged.
+- `--dem terrarium:` stops with an error when the folder has no tiles.
+- Library: `TerrariumDir` is in `imhof::terrarium`, still re-exported at the crate root. Its fields
+  are private: use `new`, `with_cache_bytes`, `with_stored_overviews` and `zoom()`.
+
 ## [0.3.0] - 2026-12-20
 
 ### Added

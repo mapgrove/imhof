@@ -86,6 +86,22 @@ imhof build --dem terrarium:./dem@12 --bbox ... --minzoom 8 --maxzoom 14 -o tile
 
 Zooms below the DEM's zoom are averaged from it, zooms above are interpolated.
 
+### Large areas
+
+For a country or more, store the averaged DEM once before building:
+
+```bash
+imhof overviews --dem terrarium:./dem@12   # writes ./dem/12-overviews/{z}/{x}/{y}.png
+imhof build --dem terrarium:./dem@12 --bbox ... --minzoom 0 --maxzoom 12 -o tiles
+```
+
+`build` finds the overviews by itself and gives the same tiles as without them. Without overviews it
+averages in memory, reading the DEM again for each low zoom once the area outgrows the cache. The
+overviews take about a third as many files as the DEM. Run the command again when DEM tiles are added
+or removed (`build` checks this) or replaced (it cannot tell).
+
+Decoded DEM tiles share a 512 MB cache; `--cache-mb` changes its size.
+
 ## Output formats
 
 `--format` picks the tile encoding: `mvt` (the default), `mlt`, or `mvt,mlt` for both side by side in
