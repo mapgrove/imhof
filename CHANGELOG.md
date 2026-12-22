@@ -6,6 +6,8 @@ All notable changes to imhof are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-22
+
 ### Added
 - `--dem pmtiles:FILE[@MAXZOOM]` reads Terrarium WebP or PNG tiles of 256, 512 or more pixels from a PMTiles
   archive, such as [Mapterhorn](https://mapterhorn.com)'s world. Low zooms come from the archive's own tiles.
@@ -104,7 +106,8 @@ First release.
 - Demo on GitHub Pages: seven mountain areas, a colour editor with presets and per-level colours, and
   a page comparing imhof on an OpenFreeMap basemap with raster hillshade.
 
-[Unreleased]: https://github.com/mapgrove/imhof/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/mapgrove/imhof/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/mapgrove/imhof/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/mapgrove/imhof/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/mapgrove/imhof/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/mapgrove/imhof/compare/v0.1.0...v0.2.0
