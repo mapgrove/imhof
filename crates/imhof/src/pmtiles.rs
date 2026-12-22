@@ -8,17 +8,22 @@
 //! ```no_run
 //! use imhof::pmtiles::{gzip, Archive, PmtilesWriter};
 //! use imhof::{TileFormat, TileId};
-//! let mut w = PmtilesWriter::new(TileFormat::Mvt);
-//! w.add_gzipped(TileId { z: 0, x: 0, y: 0 }, gzip(b"...tile bytes..."));
+//! // Tiles wait in a temporary file; use PmtilesWriter::new to keep a small archive in memory.
+//! let spool = std::fs::File::options()
+//!     .read(true).write(true).create(true).truncate(true).open("out.pmtiles.part")?;
+//! let mut w = PmtilesWriter::with_spool(TileFormat::Mvt, spool);
+//! w.add_gzipped(TileId { z: 0, x: 0, y: 0 }, &gzip(b"...tile bytes..."))?;
 //! let file = std::fs::File::create("out.pmtiles")?;
 //! w.finish(std::io::BufWriter::new(file), &Archive::default())?;
+//! std::fs::remove_file("out.pmtiles.part")?;
 //! # Ok::<(), std::io::Error>(())
 //! ```
 
 use crate::tile::{TileFormat, TileId};
 use flate2::{write::GzEncoder, Compression};
 use std::collections::HashMap;
-use std::io::{self, Write};
+use std::hash::{DefaultHasher, Hasher};
+use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 
 const HEADER_LEN: usize = 127;
 /// Header plus root directory must fit in the first 16 KiB.
@@ -98,96 +103,167 @@ struct Entry {
     run_length: u32,
 }
 
+/// A tile in the spool: 32 bytes of memory each, for as many tiles as the archive has.
+struct Record {
+    tile_id: u64,
+    /// Where the tile starts in the spool.
+    source: u64,
+    /// Hash of the content while tiles are added; its offset in the archive once laid out.
+    hash_or_offset: u64,
+    length: u32,
+    run_length: u32,
+}
+
+impl Record {
+    fn entry(&self) -> Entry {
+        Entry {
+            tile_id: self.tile_id,
+            offset: self.hash_or_offset,
+            length: self.length,
+            run_length: self.run_length,
+        }
+    }
+}
+
 /// Collects gzip-compressed tiles in any order and writes them as one PMTiles v3 archive.
 ///
-/// Tiles are held in memory until [`PmtilesWriter::finish`]: a few tens of megabytes for a region.
-pub struct PmtilesWriter {
+/// Tile data waits in a *spool* until [`finish`](Self::finish): a file, given to
+/// [`with_spool`](Self::with_spool), or memory. Only 32 bytes per tile stay in memory besides.
+/// Adding tiles in [`tile_id`] order lets `finish` read the spool front to back.
+pub struct PmtilesWriter<S = Cursor<Vec<u8>>> {
     format: TileFormat,
-    tiles: Vec<(u64, TileId, Vec<u8>)>,
+    spool: S,
+    spooled: u64,
+    records: Vec<Record>,
+    min_zoom: u8,
+    max_zoom: u8,
 }
 
 impl PmtilesWriter {
+    /// A writer that keeps all tile data in memory.
     pub fn new(format: TileFormat) -> Self {
+        Self::with_spool(format, Cursor::new(Vec::new()))
+    }
+}
+
+impl<S: Read + Write + Seek> PmtilesWriter<S> {
+    /// A writer that keeps tile data in `spool`: an empty file open for reading and writing. It
+    /// grows to the size of all tiles, and is the caller's to delete afterwards.
+    pub fn with_spool(format: TileFormat, spool: S) -> Self {
         Self {
             format,
-            tiles: Vec::new(),
+            spool,
+            spooled: 0,
+            records: Vec::new(),
+            min_zoom: u8::MAX,
+            max_zoom: 0,
         }
     }
 
     /// Adds a tile whose bytes are already gzip-compressed (see [`gzip`]). Adding the same tile
-    /// twice keeps the last one.
-    pub fn add_gzipped(&mut self, id: TileId, gzipped: Vec<u8>) {
-        self.tiles.push((tile_id(id), id, gzipped));
+    /// twice keeps the last one. After an error the writer cannot be used further.
+    pub fn add_gzipped(&mut self, id: TileId, gzipped: &[u8]) -> io::Result<()> {
+        let invalid = |what| io::Error::new(io::ErrorKind::InvalidInput, what);
+        let length = u32::try_from(gzipped.len()).map_err(|_| invalid("tile over 4 GiB"))?;
+        if length == 0 {
+            return Err(invalid("empty tile"));
+        }
+        self.spool.write_all(gzipped)?;
+        let mut hasher = DefaultHasher::new();
+        hasher.write(gzipped);
+        self.records.push(Record {
+            tile_id: tile_id(id),
+            source: self.spooled,
+            hash_or_offset: hasher.finish(),
+            length,
+            run_length: 1,
+        });
+        self.spooled += u64::from(length);
+        self.min_zoom = self.min_zoom.min(id.z);
+        self.max_zoom = self.max_zoom.max(id.z);
+        Ok(())
     }
 
     pub fn len(&self) -> usize {
-        self.tiles.len()
+        self.records.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.tiles.is_empty()
+        self.records.is_empty()
+    }
+
+    /// Points tiles with the same content at the first of them, in tile-id order. Returns the spool
+    /// positions that several tiles now share.
+    fn share_contents(&mut self) -> io::Result<HashMap<u64, Option<u64>>> {
+        let mut shared = HashMap::new();
+        self.records
+            .sort_unstable_by_key(|r| (r.hash_or_offset, r.length, r.tile_id));
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        for group in self
+            .records
+            .chunk_by_mut(|p, q| (p.hash_or_offset, p.length) == (q.hash_or_offset, q.length))
+        {
+            let Some((first, rest)) = group.split_first_mut().filter(|(_, r)| !r.is_empty()) else {
+                continue;
+            };
+            read_at(&mut self.spool, first.source, first.length, &mut a)?;
+            for r in rest {
+                // Equal hashes are only a hint: compare the bytes.
+                read_at(&mut self.spool, r.source, r.length, &mut b)?;
+                if a == b {
+                    r.source = first.source;
+                    shared.insert(first.source, None);
+                }
+            }
+        }
+        self.records.sort_unstable_by_key(|r| r.tile_id);
+        Ok(shared)
     }
 
     /// Writes the archive: header, root directory, metadata, leaf directories, tile data.
     pub fn finish(mut self, mut out: impl Write, archive: &Archive) -> io::Result<Written> {
-        if self.tiles.is_empty() {
+        if self.records.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "a PMTiles archive needs at least one tile",
             ));
         }
-        // Clustered: tile data in tile-id order. A stable sort keeps the last of duplicate ids last.
-        self.tiles.sort_by_key(|t| t.0);
-        self.tiles.dedup_by(|later, earlier| {
-            if later.0 == earlier.0 {
-                std::mem::swap(later, earlier);
-                true
-            } else {
-                false
-            }
-        });
+        // Of tiles added twice, keep the one that came last.
+        self.records
+            .sort_unstable_by_key(|r| (r.tile_id, std::cmp::Reverse(r.source)));
+        self.records.dedup_by_key(|r| r.tile_id);
+        let addressed = self.records.len() as u64;
+        let mut shared = self.share_contents()?;
 
-        let mut entries: Vec<Entry> = Vec::new();
+        // Clustered: contents get their place in the order tiles first use them.
         let mut data_len = 0u64;
         let mut contents = 0u64;
-        let mut seen: HashMap<&[u8], u64> = HashMap::new();
-        let mut order: Vec<&[u8]> = Vec::new();
-        for (id, _, bytes) in &self.tiles {
-            let length = u32::try_from(bytes.len())
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "tile over 4 GiB"))?;
-            if length == 0 {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty tile"));
-            }
-            let offset = match seen.get(bytes.as_slice()) {
-                Some(&o) => o,
-                None => {
-                    let o = data_len;
-                    seen.insert(bytes, o);
-                    order.push(bytes);
-                    data_len += u64::from(length);
+        for r in &mut self.records {
+            let known = shared.get_mut(&r.source);
+            r.hash_or_offset = match known {
+                Some(Some(offset)) => *offset,
+                known => {
+                    let offset = data_len;
+                    if let Some(k) = known {
+                        *k = Some(offset);
+                    }
+                    data_len += u64::from(r.length);
                     contents += 1;
-                    o
+                    offset
                 }
             };
-            // Consecutive ids with the same content share one entry.
-            if let Some(last) = entries.last_mut() {
-                if last.offset == offset
-                    && last.tile_id + u64::from(last.run_length) == *id
-                    && last.run_length < u32::MAX
-                {
-                    last.run_length += 1;
-                    continue;
-                }
-            }
-            entries.push(Entry {
-                tile_id: *id,
-                offset,
-                length,
-                run_length: 1,
-            });
         }
+        // Consecutive ids with the same content share one entry.
+        self.records.dedup_by(|r, last| {
+            let same = r.hash_or_offset == last.hash_or_offset
+                && last.tile_id + u64::from(last.run_length) == r.tile_id
+                && last.run_length < u32::MAX;
+            last.run_length += u32::from(same);
+            same
+        });
+        let records = &self.records;
 
-        let (root, leaves, leaf_count) = directories(&entries);
+        let (root, leaves, leaf_count) = directories(records);
         let metadata = gzip(archive.metadata.as_bytes());
 
         let root_offset = HEADER_LEN as u64;
@@ -207,14 +283,13 @@ impl PmtilesWriter {
             leaves.len() as u64,
             data_offset,
             data_len,
-            self.tiles.len() as u64,
-            entries.len() as u64,
+            addressed,
+            records.len() as u64,
             contents,
         ] {
             h.extend_from_slice(&v.to_le_bytes());
         }
-        let zooms = self.tiles.iter().map(|t| t.1.z);
-        let (min_z, max_z) = (zooms.clone().min().unwrap_or(0), zooms.max().unwrap_or(0));
+        let (min_z, max_z) = (self.min_zoom, self.max_zoom);
         h.push(1); // clustered
         h.push(GZIP); // internal compression
         h.push(GZIP); // tile compression
@@ -239,18 +314,58 @@ impl PmtilesWriter {
         out.write_all(&root)?;
         out.write_all(&metadata)?;
         out.write_all(&leaves)?;
-        for bytes in order {
-            out.write_all(bytes)?;
+        // Neighbours in the spool are copied as one piece.
+        let mut written = 0;
+        let mut piece = 0..0;
+        for r in records {
+            if r.hash_or_offset != written {
+                continue; // content an earlier tile brought along
+            }
+            written += u64::from(r.length);
+            if r.source != piece.end {
+                copy(&mut self.spool, piece, &mut out)?;
+                piece = r.source..r.source;
+            }
+            piece.end += u64::from(r.length);
         }
+        copy(&mut self.spool, piece, &mut out)?;
         out.flush()?;
         Ok(Written {
             bytes: data_offset + data_len,
-            addressed_tiles: self.tiles.len() as u64,
-            tile_entries: entries.len() as u64,
+            addressed_tiles: addressed,
+            tile_entries: records.len() as u64,
             tile_contents: contents,
             leaf_directories: leaf_count,
         })
     }
+}
+
+fn read_at(
+    spool: &mut (impl Read + Seek),
+    at: u64,
+    length: u32,
+    buf: &mut Vec<u8>,
+) -> io::Result<()> {
+    buf.resize(length as usize, 0);
+    spool.seek(SeekFrom::Start(at))?;
+    spool.read_exact(buf)
+}
+
+fn copy(
+    spool: &mut (impl Read + Seek),
+    range: std::ops::Range<u64>,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    const CHUNK: u64 = 1 << 20;
+    let mut buf = Vec::new();
+    let mut at = range.start;
+    while at < range.end {
+        let n = CHUNK.min(range.end - at);
+        read_at(spool, at, n as u32, &mut buf)?;
+        out.write_all(&buf)?;
+        at += n;
+    }
+    Ok(())
 }
 
 fn varint(out: &mut Vec<u8>, mut v: u64) {
@@ -262,41 +377,45 @@ fn varint(out: &mut Vec<u8>, mut v: u64) {
 }
 
 /// Serializes and compresses a directory (spec 4.2).
-fn directory(entries: &[Entry]) -> Vec<u8> {
+fn directory(entries: impl ExactSizeIterator<Item = Entry> + Clone) -> Vec<u8> {
     let mut b = Vec::new();
     varint(&mut b, entries.len() as u64);
     let mut last = 0;
-    for e in entries {
+    for e in entries.clone() {
         varint(&mut b, e.tile_id - last);
         last = e.tile_id;
     }
-    for e in entries {
+    for e in entries.clone() {
         varint(&mut b, u64::from(e.run_length));
     }
-    for e in entries {
+    for e in entries.clone() {
         varint(&mut b, u64::from(e.length));
     }
-    for (i, e) in entries.iter().enumerate() {
-        let contiguous =
-            i > 0 && e.offset == entries[i - 1].offset + u64::from(entries[i - 1].length);
+    let mut end = None;
+    for e in entries {
+        let contiguous = end == Some(e.offset);
         varint(&mut b, if contiguous { 0 } else { e.offset + 1 });
+        end = Some(e.offset + u64::from(e.length));
     }
     gzip(&b)
 }
 
 /// The root directory, the leaf directories section and the number of leaves. Leaves start at
-/// 4096 entries and double until the root fits, as the reference writers do.
-fn directories(entries: &[Entry]) -> (Vec<u8>, Vec<u8>, u64) {
-    let root = directory(entries);
-    if root.len() <= MAX_ROOT_LEN {
-        return (root, Vec::new(), 0);
+/// 4096 entries, or more for very large archives, and double until the root fits.
+fn directories(records: &[Record]) -> (Vec<u8>, Vec<u8>, u64) {
+    // An entry takes a byte or more, even compressed well: do not try the hopeless.
+    if records.len() < 1 << 20 {
+        let root = directory(records.iter().map(Record::entry));
+        if root.len() <= MAX_ROOT_LEN {
+            return (root, Vec::new(), 0);
+        }
     }
-    let mut leaf_size = 4096;
+    let mut leaf_size = (records.len() / 3500).max(4096);
     loop {
         let mut leaves = Vec::new();
         let mut root_entries = Vec::new();
-        for chunk in entries.chunks(leaf_size) {
-            let leaf = directory(chunk);
+        for chunk in records.chunks(leaf_size) {
+            let leaf = directory(chunk.iter().map(Record::entry));
             root_entries.push(Entry {
                 tile_id: chunk[0].tile_id,
                 offset: leaves.len() as u64,
@@ -305,7 +424,7 @@ fn directories(entries: &[Entry]) -> (Vec<u8>, Vec<u8>, u64) {
             });
             leaves.extend_from_slice(&leaf);
         }
-        let root = directory(&root_entries);
+        let root = directory(root_entries.iter().copied());
         if root.len() <= MAX_ROOT_LEN {
             return (root, leaves, root_entries.len() as u64);
         }
@@ -393,11 +512,11 @@ mod tests {
     fn archive_round_trips() {
         let mut w = PmtilesWriter::new(TileFormat::Mlt);
         // Out of order, with two identical neighbours (run) and one identical far tile (dedup).
-        w.add_gzipped(t(1, 1, 0), gzip(b"d"));
-        w.add_gzipped(t(0, 0, 0), gzip(b"a"));
-        w.add_gzipped(t(1, 0, 0), gzip(b"same"));
-        w.add_gzipped(t(1, 0, 1), gzip(b"same"));
-        w.add_gzipped(t(2, 0, 0), gzip(b"a"));
+        w.add_gzipped(t(1, 1, 0), &gzip(b"d")).unwrap();
+        w.add_gzipped(t(0, 0, 0), &gzip(b"a")).unwrap();
+        w.add_gzipped(t(1, 0, 0), &gzip(b"same")).unwrap();
+        w.add_gzipped(t(1, 0, 1), &gzip(b"same")).unwrap();
+        w.add_gzipped(t(2, 0, 0), &gzip(b"a")).unwrap();
         let mut file = Vec::new();
         let written = w
             .finish(
@@ -453,7 +572,7 @@ mod tests {
                     continue;
                 }
                 let body = "x".repeat((seed >> 20) as usize % 300 + 1) + &format!("{x}/{y}");
-                w.add_gzipped(t(8, x, y), gzip(body.as_bytes()));
+                w.add_gzipped(t(8, x, y), &gzip(body.as_bytes())).unwrap();
                 count += 1;
             }
         }
@@ -472,5 +591,96 @@ mod tests {
             total += es.iter().map(|e| e.run_length as usize).sum::<usize>();
         }
         assert_eq!(total, count);
+    }
+    /// Deterministic varied tiles, some of them equal.
+    fn some_tiles() -> Vec<(TileId, Vec<u8>)> {
+        let mut tiles = Vec::new();
+        for z in 0..6u8 {
+            for x in 0..1u32 << z {
+                for y in 0..1u32 << z {
+                    let body = match (x * 7 + y * 3) % 5 {
+                        0 => "flat".to_owned(),
+                        1 => format!("half {}", x / 2),
+                        _ => format!("{z}/{x}/{y}").repeat((x + y) as usize % 9 + 1),
+                    };
+                    tiles.push((t(z, x, y), gzip(body.as_bytes())));
+                }
+            }
+        }
+        tiles.sort_by_key(|(id, _)| tile_id(*id));
+        tiles
+    }
+
+    fn write<S: Read + Write + Seek>(
+        mut w: PmtilesWriter<S>,
+        tiles: &[(TileId, Vec<u8>)],
+    ) -> (Vec<u8>, Written) {
+        for (id, bytes) in tiles {
+            w.add_gzipped(*id, bytes).unwrap();
+        }
+        let mut file = Vec::new();
+        let written = w.finish(&mut file, &Archive::default()).unwrap();
+        (file, written)
+    }
+
+    #[test]
+    fn spool_and_order_do_not_change_the_archive() {
+        let tiles = some_tiles();
+        let (expected, written) = write(PmtilesWriter::new(TileFormat::Mvt), &tiles);
+        assert!(written.tile_contents < written.tile_entries);
+        assert!(written.tile_entries < written.addressed_tiles);
+
+        let mut shuffled = tiles.clone();
+        let n = shuffled.len();
+        for i in 0..n {
+            shuffled.swap(i, (i * 7919 + 13) % n);
+        }
+        // An outdated version of a tile comes first and must not survive.
+        shuffled.insert(0, (tiles[40].0, gzip(b"outdated")));
+        let (memory, _) = write(PmtilesWriter::new(TileFormat::Mvt), &shuffled);
+        assert!(memory == expected);
+
+        let path = std::env::temp_dir().join(format!("imhof-spool-{}", std::process::id()));
+        let spool = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        let (file, _) = write(PmtilesWriter::with_spool(TileFormat::Mvt, spool), &shuffled);
+        std::fs::remove_file(&path).unwrap();
+        assert!(file == expected);
+
+        // Every tile reads back.
+        let u = |at: usize| u64::from_le_bytes(file[at..at + 8].try_into().unwrap()) as usize;
+        let root = read_directory(&file[u(8)..u(8) + u(16)]);
+        for (id, bytes) in &tiles {
+            let id = tile_id(*id);
+            let e = root[root.partition_point(|e| e.tile_id <= id) - 1];
+            assert!(id < e.tile_id + u64::from(e.run_length));
+            let at = u(56) + e.offset as usize;
+            assert_eq!(&file[at..at + e.length as usize], bytes);
+        }
+    }
+
+    #[test]
+    fn tiles_with_colliding_hashes_stay_apart() {
+        let mut w = PmtilesWriter::new(TileFormat::Mvt);
+        for (x, body) in [b"aaaa", b"bbbb", b"aaaa"].iter().enumerate() {
+            w.add_gzipped(t(2, x as u32, 0), *body).unwrap();
+        }
+        w.records.iter_mut().for_each(|r| r.hash_or_offset = 1);
+        let mut file = Vec::new();
+        let written = w.finish(&mut file, &Archive::default()).unwrap();
+        assert_eq!(written.tile_contents, 2);
+        assert!(file.ends_with(b"aaaabbbb"));
+    }
+
+    #[test]
+    fn empty_input_is_an_error() {
+        let mut w = PmtilesWriter::new(TileFormat::Mvt);
+        assert!(w.add_gzipped(t(0, 0, 0), b"").is_err());
+        assert!(w.finish(Vec::new(), &Archive::default()).is_err());
     }
 }

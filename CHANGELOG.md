@@ -13,6 +13,12 @@ All notable changes to imhof are recorded here. The format follows
 - `--cache-mb`: memory for decoded DEM tiles (512 MB by default).
 
 ### Changed
+- PMTiles builds keep tile data on disk, in `<output>.part`, instead of in memory; 32 bytes per tile
+  stay in memory. The file is deleted at the end. Archives are byte for byte the same.
+- `imhof build` works through each zoom in batches, so memory no longer grows with the tile count
+  beyond a few bytes per tile.
+- Library: `PmtilesWriter::with_spool` takes a file for the tile data; `new` still keeps it in memory.
+  `add_gzipped` borrows the bytes and returns an `io::Result`.
 - Low zooms build much faster: each zoom is averaged from the one above it instead of from every DEM
   pixel. The demo areas at z5-8 take 0.1 s instead of 33 s.
 - Decoded DEM tiles are shared between threads, and tiles are built in Hilbert order so that

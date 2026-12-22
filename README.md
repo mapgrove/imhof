@@ -274,7 +274,8 @@ These settings control tile size most:
 - Very steep terrain, such as Everest at z12, fills large areas with the darkest level. Lower
   `z_factor` or move the shadow thresholds for such areas with a zoom override.
 - Input is Terrarium PNG tiles or the synthetic source. GeoTIFF and Mapbox Terrain-RGB are not read yet.
-- A PMTiles archive is built in memory before it is written: about the size of the archive.
+- A PMTiles build needs free disk space for twice the archive: tiles wait in `<output>.part` until the
+  directories in front of them can be written.
 - Rings are not repaired after quantization; at very high `simplify` a ring can self-intersect.
 
 ## Status and roadmap
