@@ -111,6 +111,13 @@ them more at each lower zoom, for example:
 With these settings and the z7 Terrarium tiles (16,384 files, 0.7 GB), zooms 0 to 7 of the world take
 16 seconds on an 8-core laptop, after 10 seconds for the overviews, and give a 22 MB archive.
 
+`build` shows how many tiles are done and about how long the rest will take: in a terminal as one
+updating line, in a log once a minute. If it is interrupted, run the same command again and it
+continues after the last finished batch of 4,096 tiles. The record of finished tiles is
+`<output>.part.log`, or `.imhof-build` in an output folder, until the build is complete. With other
+settings, DEM tiles or another imhof version `build` stops instead of mixing the two; `--restart` starts
+over. DEM tiles replaced under the same name are not noticed.
+
 Decoded DEM tiles share a 512 MB cache; `--cache-mb` changes its size.
 
 ## Output formats

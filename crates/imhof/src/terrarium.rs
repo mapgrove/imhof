@@ -151,20 +151,25 @@ impl TerrariumDir {
         std::fs::write(self.overview_dir().join("overviews.json"), self.manifest())
     }
 
-    /// Describes the DEM tiles the overviews are made from.
-    fn manifest(&self) -> String {
-        let tiles = &self.index()[usize::from(self.zoom)];
+    /// A number that changes when DEM tiles are added or removed, but not when they are replaced by
+    /// others of the same name.
+    pub fn fingerprint(&self) -> u64 {
         // FNV-1a over the tile keys.
-        let hash = tiles
+        self.index()[usize::from(self.zoom)]
             .iter()
             .flat_map(|k| k.to_le_bytes())
             .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
                 (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-            });
+            })
+    }
+
+    /// Describes the DEM tiles the overviews are made from.
+    fn manifest(&self) -> String {
         format!(
-            "{{\"generator\": \"imhof\", \"version\": 1, \"zoom\": {}, \"tiles\": {}, \"hash\": \"{hash:016x}\"}}\n",
+            "{{\"generator\": \"imhof\", \"version\": 1, \"zoom\": {}, \"tiles\": {}, \"hash\": \"{:016x}\"}}\n",
             self.zoom,
-            tiles.len()
+            self.index()[usize::from(self.zoom)].len(),
+            self.fingerprint()
         )
     }
 

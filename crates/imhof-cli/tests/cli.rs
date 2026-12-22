@@ -232,3 +232,90 @@ fn a_failed_archive_leaves_no_files() {
     assert!(files(dir.0.to_str().unwrap(), "part").is_empty());
     assert!(files(dir.0.to_str().unwrap(), "pmtiles").is_empty());
 }
+
+/// Starts a build and kills it once its journal holds `bytes` after the first line.
+fn interrupt(args: &[&str], journal: &Path, bytes: usize) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_imhof"))
+        .args(args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let recorded = || {
+        let text = std::fs::read(journal).unwrap_or_default();
+        let line = text.iter().position(|&b| b == b'\n');
+        line.map_or(0, |end| text.len() - end - 1)
+    };
+    while recorded() < bytes {
+        assert!(child.try_wait().unwrap().is_none(), "finished too early");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(journal.exists());
+}
+
+const LONG: [&str; 5] = ["build", AREA, "--minzoom=8", "--maxzoom=12", "--batch=2"];
+
+#[test]
+fn an_interrupted_archive_continues() {
+    let dir = Folder::new("resume");
+    let (whole, out) = (dir.path("whole.pmtiles"), dir.path("a.pmtiles"));
+    let journal = dir.0.join("a.pmtiles.part.log");
+    let args = |out| [&LONG[..], &["-o", out]].concat();
+    succeeds(&args(&whole));
+
+    // Twice, further along the second time.
+    interrupt(&args(&out), &journal, 150);
+    interrupt(&args(&out), &journal, 400);
+
+    // Other settings must not continue it, nor throw it away.
+    let err = fails(&[&args(&out)[..], &["--format=mlt"]].concat());
+    assert!(err.contains("--restart"), "{err}");
+
+    // A tile that was still being written.
+    let mut part = std::fs::File::options()
+        .append(true)
+        .open(dir.0.join("a.pmtiles.part"))
+        .unwrap();
+    std::io::Write::write_all(&mut part, b"half a tile").unwrap();
+
+    let text = succeeds(&args(&out));
+    assert!(text.contains("continuing an interrupted build"), "{text}");
+    assert!(std::fs::read(&whole).unwrap() == std::fs::read(&out).unwrap());
+    let stats = |name: &str| std::fs::read_to_string(dir.0.join(name)).unwrap();
+    assert_eq!(stats("whole.stats.json"), stats("a.stats.json"));
+    assert!(files(dir.0.to_str().unwrap(), "log").is_empty());
+    assert!(files(dir.0.to_str().unwrap(), "part").is_empty());
+}
+
+#[test]
+fn an_interrupted_folder_continues_or_restarts() {
+    let dir = Folder::new("resume-folder");
+    let (whole, out) = (dir.path("whole"), dir.path("tiles"));
+    let journal = dir.0.join("tiles/.imhof-build");
+    let args = |out| [&LONG[..], &["-o", out]].concat();
+    let same = |a: &str, b: &str| {
+        let names = files(a, "mvt");
+        assert_eq!(names, files(b, "mvt"));
+        for n in names {
+            let read = |dir: &str| std::fs::read(Path::new(dir).join(&n).with_extension("mvt"));
+            assert!(read(a).unwrap() == read(b).unwrap(), "{}", n.display());
+        }
+    };
+    succeeds(&args(&whole));
+    interrupt(&args(&out), &journal, 150);
+    assert!(succeeds(&args(&out)).contains("continuing"));
+    same(&whole, &out);
+    assert!(!journal.exists());
+
+    // Started over with fewer zooms: nothing of the unfinished build stays behind.
+    let again = dir.path("again");
+    interrupt(&args(&again), &dir.0.join("again/.imhof-build"), 150);
+    let short = ["build", AREA, "--minzoom=9", "--maxzoom=9"];
+    let expected = dir.path("short");
+    succeeds(&[&short[..], &["-o", &expected]].concat());
+    let text = succeeds(&[&short[..], &["--restart", "-o", &again]].concat());
+    assert!(!text.contains("continuing"));
+    same(&expected, &again);
+}

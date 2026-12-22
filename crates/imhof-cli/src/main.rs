@@ -1,8 +1,13 @@
+mod journal;
+mod progress;
+
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use imhof::pmtiles::{self, Archive, PmtilesWriter};
 use imhof::terrarium::OverviewState;
 use imhof::{render_levels, Config, DemSource, Synthetic, TerrariumDir, TileFormat, TileId};
+use journal::{Batch, Journal, Size};
+use progress::Progress;
 use rayon::prelude::*;
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -73,6 +78,13 @@ struct Build {
     /// Memory for decoded DEM tiles, in megabytes.
     #[arg(long, default_value_t = 512)]
     cache_mb: usize,
+    /// Start over instead of continuing an interrupted build of the same output.
+    #[arg(long)]
+    restart: bool,
+    /// Tiles rendered before their results are stored and counted. Large enough to keep every core
+    /// busy, small enough to hold in memory.
+    #[arg(long, default_value_t = 4096, hide = true, value_parser = clap::value_parser!(u32).range(1..))]
+    batch: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -90,16 +102,36 @@ impl From<Format> for TileFormat {
     }
 }
 
-/// Tiles rendered before their results are written and counted. Large enough to keep every core
-/// busy, small enough to hold in memory.
-const BATCH: usize = 4096;
-
 /// One tile in one format. `gzipped` is empty when the tile already went to a folder.
 struct Made {
-    bytes: usize,
-    gzip_bytes: usize,
-    vertices: usize,
+    size: Size,
     gzipped: Vec<u8>,
+}
+
+/// What is known about a zoom so far, from this run and an interrupted one before it.
+struct Zoom {
+    sizes: Vec<Sizes>,
+    empty: usize,
+    seconds: f64,
+    /// Tiles up to this one, along the Hilbert curve, are finished.
+    last: Option<TileId>,
+}
+
+impl Zoom {
+    fn add(&mut self, batch: &Batch, budget_kb: f64) {
+        for (id, made) in &batch.tiles {
+            for (size, sizes) in made.iter().zip(&mut self.sizes) {
+                sizes.add(*id, size, budget_kb);
+            }
+        }
+        self.empty += batch.empty as usize;
+        self.seconds = batch.seconds;
+        self.last = Some(batch.last);
+    }
+
+    fn tiles(&self) -> usize {
+        self.empty + self.sizes[0].gzip.len()
+    }
 }
 
 /// Tile sizes of one zoom in one format.
@@ -108,49 +140,31 @@ struct Sizes {
     gzip: Vec<u32>,
     bytes: u64,
     vertices: u64,
-    largest: Option<(usize, TileId)>,
+    largest: Option<(u32, TileId)>,
     over_budget: usize,
     first_over: Option<TileId>,
 }
 
 impl Sizes {
-    fn add(&mut self, id: TileId, made: &Made, budget_kb: f64) {
-        self.gzip.push(made.gzip_bytes as u32);
-        self.bytes += made.bytes as u64;
-        self.vertices += made.vertices as u64;
+    fn add(&mut self, id: TileId, made: &Size, budget_kb: f64) {
+        self.gzip.push(made.gzip_bytes);
+        self.bytes += u64::from(made.bytes);
+        self.vertices += u64::from(made.vertices);
         if self.largest.is_none_or(|(n, _)| made.gzip_bytes >= n) {
             self.largest = Some((made.gzip_bytes, id));
         }
-        if made.gzip_bytes as f64 / 1024.0 > budget_kb {
+        if f64::from(made.gzip_bytes) / 1024.0 > budget_kb {
             self.over_budget += 1;
             self.first_over.get_or_insert(id);
         }
     }
 }
 
-/// Tile data waiting for the archive to be written: `<archive>.part`, deleted when dropped.
-struct Spool(PathBuf);
-
-impl Spool {
-    fn create(archive: &Path) -> Result<(Self, std::fs::File)> {
-        let mut path = archive.as_os_str().to_owned();
-        path.push(".part");
-        let path = PathBuf::from(path);
-        let file = std::fs::File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)
-            .with_context(|| format!("creating {}", path.display()))?;
-        Ok((Self(path), file))
-    }
-}
-
-impl Drop for Spool {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
+/// `path` with more text at the end of its name.
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
 }
 
 /// The tiles of zoom `z` in any of the given `(x0, y0, x1, y1)` ranges, once each, along the
@@ -180,6 +194,29 @@ fn tiles_in(ranges: Vec<(u32, u32, u32, u32)>, z: u8) -> impl Iterator<Item = Ti
     })
 }
 
+/// How many tiles [`tiles_in`] gives.
+fn count_tiles(ranges: &[(u32, u32, u32, u32)]) -> u64 {
+    let top = ranges.iter().map(|r| r.1).min().unwrap_or(1);
+    let bottom = ranges.iter().map(|r| r.3).max().unwrap_or(0);
+    (top..=bottom)
+        .map(|y| {
+            let mut spans: Vec<(u32, u32)> = ranges
+                .iter()
+                .filter(|r| (r.1..=r.3).contains(&y))
+                .map(|r| (r.0, r.2 + 1))
+                .collect();
+            spans.sort_unstable();
+            let mut end = 0;
+            let mut count = 0;
+            for (x0, x1) in spans {
+                count += u64::from(x1.saturating_sub(x0.max(end)));
+                end = end.max(x1);
+            }
+            count
+        })
+        .sum()
+}
+
 fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Config => {
@@ -191,8 +228,9 @@ fn main() -> Result<()> {
     }
 }
 
-/// The elevation source for a build from `minzoom` up.
-fn source(spec: &str, cache_mb: usize, minzoom: u8) -> Result<Box<dyn DemSource>> {
+/// The elevation source for a build from `minzoom` up, and a number that tells its tiles apart from
+/// other tiles in the same folder.
+fn source(spec: &str, cache_mb: usize, minzoom: u8) -> Result<(Box<dyn DemSource>, u64)> {
     if let Some(rest) = spec.strip_prefix("synthetic") {
         let seed = rest
             .strip_prefix(':')
@@ -200,7 +238,7 @@ fn source(spec: &str, cache_mb: usize, minzoom: u8) -> Result<Box<dyn DemSource>
             .transpose()
             .context("synthetic seed")?
             .unwrap_or(7);
-        return Ok(Box::new(Synthetic::new(seed)));
+        return Ok((Box::new(Synthetic::new(seed)), 0));
     }
     if spec.starts_with("terrarium:") {
         let mut dem = terrarium(spec, cache_mb)?;
@@ -219,7 +257,8 @@ fn source(spec: &str, cache_mb: usize, minzoom: u8) -> Result<Box<dyn DemSource>
                 OverviewState::Missing => {}
             }
         }
-        return Ok(Box::new(dem));
+        let fingerprint = dem.fingerprint();
+        return Ok((Box::new(dem), fingerprint));
     }
     bail!("unknown --dem {spec:?}: use synthetic[:SEED] or terrarium:DIR@ZOOM")
 }
@@ -300,7 +339,7 @@ fn build(b: Build) -> Result<()> {
         None => Config::default(),
     };
     config.validate().map_err(anyhow::Error::msg)?;
-    let dem = source(&b.dem, b.cache_mb, b.minzoom)?;
+    let (dem, dem_fingerprint) = source(&b.dem, b.cache_mb, b.minzoom)?;
 
     let mut formats: Vec<TileFormat> = Vec::new();
     for f in &b.format {
@@ -308,33 +347,104 @@ fn build(b: Build) -> Result<()> {
             formats.push((*f).into());
         }
     }
-    let mut archive = if b.out.extension().is_some_and(|e| e == "pmtiles") {
-        if formats.len() != 1 {
-            bail!("a .pmtiles archive holds one tile format: pass --format mvt or --format mlt");
-        }
-        if let Some(dir) = b.out.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir)?;
-        }
-        let (spool, file) = Spool::create(&b.out)?;
-        Some((PmtilesWriter::with_spool(formats[0], file), spool))
+    let to_archive = b.out.extension().is_some_and(|e| e == "pmtiles");
+    if to_archive && formats.len() != 1 {
+        bail!("a .pmtiles archive holds one tile format: pass --format mvt or --format mlt");
+    }
+    let dir = if to_archive {
+        b.out.parent().filter(|d| !d.as_os_str().is_empty())
     } else {
-        prepare_out(&b.out, b.minzoom, b.maxzoom)?;
-        None
+        Some(b.out.as_path())
     };
+    if let Some(dir) = dir {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+
+    // Everything that decides which tiles come out, and what is in them.
+    let build = json!({
+        "imhof": env!("CARGO_PKG_VERSION"),
+        "dem": b.dem,
+        "dem_tiles": format!("{dem_fingerprint:016x}"),
+        "config": config,
+        "areas": areas,
+        "zooms": [b.minzoom, b.maxzoom],
+        "formats": formats.iter().map(|f| f.extension()).collect::<Vec<_>>(),
+    });
+    let mut zooms: Vec<Zoom> = (b.minzoom..=b.maxzoom)
+        .map(|_| Zoom {
+            sizes: formats.iter().map(|_| Sizes::default()).collect(),
+            empty: 0,
+            seconds: 0.0,
+            last: None,
+        })
+        .collect();
+    // Tile data for an archive waits in a file until the directories in front of it are known.
+    let mut spool = None;
+    let (journal_path, data) = if to_archive {
+        let part = with_suffix(&b.out, ".part");
+        (with_suffix(&b.out, ".part.log"), vec![part])
+    } else {
+        (b.out.join(".imhof-build"), vec![])
+    };
+    let mut finished = Vec::new();
+    let mut journal = Journal::open(
+        journal_path,
+        &data,
+        &build.to_string(),
+        b.restart,
+        |batch| {
+            let zoom = &mut zooms[usize::from(batch.last.z - b.minzoom)];
+            zoom.add(&batch, b.budget_kb);
+            if to_archive {
+                finished.extend(batch.tiles.iter().map(|(id, s)| (*id, s[0].gzip_bytes)));
+            }
+            Ok(())
+        },
+    )?;
+    let continued = journal.batches() > 0;
+    if let Some(path) = data.first() {
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(!continued)
+            .open(path)
+            .with_context(|| format!("opening {}", path.display()))?;
+        let mut writer = PmtilesWriter::with_spool(formats[0], file.try_clone()?);
+        for (id, length) in std::mem::take(&mut finished) {
+            writer.add_spooled(id, length).with_context(|| {
+                format!("{} is damaged; add --restart to start over", path.display())
+            })?;
+        }
+        // Tiles of a batch that was not finished.
+        file.set_len(writer.spooled())?;
+        spool = Some((writer, file));
+    } else if !continued {
+        clear_zooms(&b.out, b.minzoom, b.maxzoom, &journal)?;
+    }
+
+    let ranges = |z| -> Vec<_> { areas.iter().map(|a| tile_range(a, z)).collect() };
+    let before: usize = zooms.iter().map(Zoom::tiles).sum();
+    let total = (b.minzoom..=b.maxzoom)
+        .map(|z| count_tiles(&ranges(z)))
+        .sum();
+    let mut progress = Progress::new(total, before as u64);
+    if continued {
+        println!("continuing an interrupted build: {before} of {total} tiles are finished (--restart starts over)");
+    }
 
     println!("zoom  format  tiles  empty   mean KB  mean gz KB  p95 gz KB  max gz KB  vertices/tile  time");
     let mut zoom_stats = Vec::new();
-    for z in b.minzoom..=b.maxzoom {
-        let ranges = areas.iter().map(|a| tile_range(a, z)).collect();
-        let mut ids = tiles_in(ranges, z);
-        let mut sizes: Vec<Sizes> = formats.iter().map(|_| Sizes::default()).collect();
-        let mut empty = 0usize;
+    for (z, mut zoom) in (b.minzoom..=b.maxzoom).zip(zooms) {
+        let done = zoom.last.map(pmtiles::tile_id);
+        let mut ids = tiles_in(ranges(z), z).skip_while(|&t| Some(pmtiles::tile_id(t)) <= done);
+        let seconds_before = zoom.seconds;
         let t0 = Instant::now();
         loop {
-            let batch: Vec<TileId> = ids.by_ref().take(BATCH).collect();
-            if batch.is_empty() {
+            let batch: Vec<TileId> = ids.by_ref().take(b.batch as usize).collect();
+            let Some(&last) = batch.last() else {
                 break;
-            }
+            };
             // Each tile is built once and encoded in every format.
             let results: Vec<Option<Vec<Made>>> = batch
                 .par_iter()
@@ -346,8 +456,12 @@ fn build(b: Build) -> Result<()> {
                     for &format in &formats {
                         let t = levels.encode(format);
                         let mut gzipped = pmtiles::gzip(&t.bytes);
-                        let gzip_bytes = gzipped.len();
-                        if archive.is_none() {
+                        let size = Size {
+                            bytes: u32::try_from(t.bytes.len())?,
+                            gzip_bytes: u32::try_from(gzipped.len())?,
+                            vertices: u32::try_from(t.vertices)?,
+                        };
+                        if !to_archive {
                             gzipped = Vec::new();
                             let dir = b.out.join(format!("{}/{}", id.z, id.x));
                             std::fs::create_dir_all(&dir)?;
@@ -356,32 +470,45 @@ fn build(b: Build) -> Result<()> {
                                 &t.bytes,
                             )?;
                         }
-                        made.push(Made {
-                            bytes: t.bytes.len(),
-                            gzip_bytes,
-                            vertices: t.vertices,
-                            gzipped,
-                        });
+                        made.push(Made { size, gzipped });
                     }
                     Ok(Some(made))
                 })
                 .collect::<Result<_>>()?;
-            for (&id, made) in batch.iter().zip(&results) {
-                let Some(made) = made else {
-                    empty += 1;
-                    continue;
-                };
-                for (made, sizes) in made.iter().zip(&mut sizes) {
-                    sizes.add(id, made, b.budget_kb);
-                    if let Some((writer, _)) = &mut archive {
+            if let Some((writer, file)) = &mut spool {
+                for (&id, made) in batch.iter().zip(&results) {
+                    for made in made.iter().flatten() {
                         writer
                             .add_gzipped(id, &made.gzipped)
                             .context("writing tile data")?;
                     }
                 }
+                // The journal must never be ahead of the data.
+                file.sync_data().context("writing tile data")?;
             }
+            let record = Batch {
+                last,
+                empty: results.iter().filter(|r| r.is_none()).count() as u32,
+                seconds: seconds_before + t0.elapsed().as_secs_f64(),
+                tiles: batch
+                    .iter()
+                    .zip(&results)
+                    .filter_map(|(&id, made)| {
+                        Some((id, made.as_ref()?.iter().map(|m| m.size).collect()))
+                    })
+                    .collect(),
+            };
+            journal.add(&record)?;
+            zoom.add(&record, b.budget_kb);
+            progress.add(batch.len() as u64, z);
         }
-        let secs = t0.elapsed().as_secs_f64();
+        progress.clear();
+        let Zoom {
+            mut sizes,
+            empty,
+            seconds,
+            ..
+        } = zoom;
         for (fi, (&format, made)) in formats.iter().zip(&mut sizes).enumerate() {
             made.gzip.sort_unstable();
             let count = made.gzip.len();
@@ -394,7 +521,7 @@ fn build(b: Build) -> Result<()> {
                 format.extension(),
                 f64::from(percentile(&made.gzip, 0.95)) / 1024.0,
                 f64::from(percentile(&made.gzip, 1.0)) / 1024.0,
-                if fi == 0 { format!("{secs:.1}s") } else { String::new() }
+                if fi == 0 { format!("{seconds:.1}s") } else { String::new() }
             );
             if let Some(first) = made.first_over {
                 println!(
@@ -426,8 +553,9 @@ fn build(b: Build) -> Result<()> {
     ];
     let stats = json!({ "dem": b.dem, "config": config, "zooms": zoom_stats });
 
-    if let Some((writer, _spool)) = archive {
+    if let Some((writer, _)) = spool {
         if writer.is_empty() {
+            journal.finish();
             bail!("no tiles to write: the areas have no relief in this DEM");
         }
         let metadata = json!({
@@ -452,6 +580,7 @@ fn build(b: Build) -> Result<()> {
         )?;
         let stats_path = b.out.with_extension("stats.json");
         std::fs::write(&stats_path, serde_json::to_string_pretty(&stats)?)?;
+        journal.finish();
         println!(
             "wrote {} ({:.1} MB, {} tiles, {} unique, {} leaf directories) and {}",
             b.out.display(),
@@ -485,25 +614,35 @@ fn build(b: Build) -> Result<()> {
         b.out.join("stats.json"),
         serde_json::to_string_pretty(&stats)?,
     )?;
+    journal.finish();
     println!("wrote {}", b.out.display());
     Ok(())
 }
 
 /// Clears zoom folders of an earlier imhof build in `out`, so no stale tiles stay behind.
-/// Folders that imhof did not write (no metadata.json from imhof) are left alone.
-fn prepare_out(out: &Path, minzoom: u8, maxzoom: u8) -> Result<()> {
-    let meta = out.join("metadata.json");
-    if let Ok(text) = std::fs::read_to_string(&meta) {
-        if text.contains("\"generator\": \"imhof") {
-            for z in minzoom..=maxzoom {
-                let dir = out.join(z.to_string());
-                if dir.is_dir() {
-                    std::fs::remove_dir_all(&dir)?;
-                }
+/// Folders that imhof did not write (no metadata.json or journal from imhof) are left alone.
+fn clear_zooms(out: &Path, minzoom: u8, maxzoom: u8, journal: &Journal) -> Result<()> {
+    let clear = |zooms: std::ops::RangeInclusive<u8>| -> Result<()> {
+        for z in zooms {
+            let dir = out.join(z.to_string());
+            if dir.is_dir() {
+                std::fs::remove_dir_all(&dir)?;
             }
         }
+        Ok(())
+    };
+    // An unfinished build has no metadata.json yet; its journal says which zooms it wrote.
+    let zooms = journal
+        .discarded()
+        .and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .and_then(|build| serde_json::from_value::<(u8, u8)>(build["zooms"].clone()).ok());
+    if let Some((from, to)) = zooms {
+        clear(from..=to)?;
     }
-    std::fs::create_dir_all(out)?;
+    let metadata = std::fs::read_to_string(out.join("metadata.json"));
+    if metadata.is_ok_and(|text| text.contains("\"generator\": \"imhof")) {
+        clear(minzoom..=maxzoom)?;
+    }
     Ok(())
 }
 
@@ -529,6 +668,7 @@ mod tests {
             })
             .collect();
         expected.sort_by_key(|&t| pmtiles::tile_id(t));
+        assert_eq!(count_tiles(&ranges), expected.len() as u64);
         assert!(tiles_in(ranges, 6).eq(expected));
         assert_eq!(tiles_in(vec![(0, 0, 0, 0)], 0).count(), 1);
     }

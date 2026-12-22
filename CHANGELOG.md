@@ -11,6 +11,10 @@ All notable changes to imhof are recorded here. The format follows
   `DIR/ZOOM-overviews`. `imhof build` reads them from there, and stops if DEM tiles were added or
   removed since. Tiles are the same with or without them.
 - `--cache-mb`: memory for decoded DEM tiles (512 MB by default).
+- An interrupted `imhof build` continues when the same command is run again; `--restart` starts over.
+  Two builds of the same output at once are refused.
+- `imhof build` shows progress and the time left.
+- Library: `PmtilesWriter::add_spooled` and `spooled`, to continue a spool; `TerrariumDir::fingerprint`.
 - `sea_level` setting: everything below it is flat. The world at zooms 0-7 has 7,523 tiles instead of
   17,418 with the sea floor.
 
