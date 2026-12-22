@@ -32,7 +32,7 @@ cheap to restyle.
 imhof is not on crates.io yet. Install the CLI from Git, or build from a clone:
 
 ```bash
-cargo install --git https://github.com/mapgrove/imhof --tag v0.3.0 imhof-cli
+cargo install --git https://github.com/mapgrove/imhof --tag v0.4.0 imhof-cli
 ```
 
 ## Quick start
@@ -307,6 +307,7 @@ This is an early version.
 - [x] Core pipeline, MVT encoder, CLI, Terrarium and synthetic sources, MapLibre demo
 - [x] MLT (MapLibre Tile) output alongside MVT
 - [x] PMTiles archives
+- [x] Whole-world builds: DEM overviews, no sea floor, progress, and continuing after an interruption
 - [x] Demo on GitHub Pages, with a colour editor and a basemap comparison
 - [ ] Repair rings that self-intersect after quantization
 - [ ] WASM build for building tiles in the browser
