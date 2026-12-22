@@ -87,13 +87,26 @@ pub struct Override {
     pub encoding: Option<Encoding>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Config {
     #[serde(flatten)]
     pub style: Style,
+    /// Everything below this elevation, in metres, is flattened to it. At 0 the sea floor gets no
+    /// shading, and neither does land below sea level. `None` (`null`) shades both.
+    pub sea_level: Option<f32>,
     /// Keys are a zoom (`"12"`) or an inclusive range (`"0-9"`). Later keys win where ranges overlap.
     pub zooms: BTreeMap<String, Override>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            style: Style::default(),
+            sea_level: Some(0.0),
+            zooms: BTreeMap::new(),
+        }
+    }
 }
 
 fn parse_range(key: &str) -> Option<(u8, u8)> {
@@ -151,6 +164,14 @@ mod tests {
         assert_eq!(c.style_for(10).blur, 2.0);
         assert_eq!(c.style_for(12).blur, 0.5);
         assert_eq!(c.style_for(12).shadow, Style::default().shadow);
+    }
+
+    #[test]
+    fn sea_level_is_zero_unless_changed() {
+        let level = |json| serde_json::from_str::<Config>(json).unwrap().sea_level;
+        assert_eq!(level("{}"), Some(0.0));
+        assert_eq!(level(r#"{"sea_level":-430}"#), Some(-430.0));
+        assert_eq!(level(r#"{"sea_level":null}"#), None);
     }
 
     #[test]

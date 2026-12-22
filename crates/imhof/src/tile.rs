@@ -4,7 +4,7 @@ use crate::config::{Config, Encoding, Style};
 use crate::contour::contour;
 use crate::dem::DemSource;
 use crate::geom::{clip, contains, signed_area, signed_area_i, simplify, smooth, Ring};
-use crate::grid::gaussian_blur;
+use crate::grid::{gaussian_blur, Grid};
 use crate::mlt::{self, LevelFeature};
 use crate::mvt::{encode_tile, LayerBuilder, Polygon, Value};
 use crate::shade::{hillshade, pixel_size_m};
@@ -21,9 +21,14 @@ pub struct TileId {
 
 impl TileId {
     pub fn center_lat(&self) -> f64 {
+        self.lat_at(f64::from(TILE_PX) / 2.0)
+    }
+
+    /// Latitude `row` pixels below the tile's top edge; the row may lie outside the tile.
+    pub fn lat_at(&self, row: f64) -> f64 {
         let n = f64::from(1u32 << self.z);
-        let yc = (f64::from(self.y) + 0.5) / n;
-        (std::f64::consts::PI * (1.0 - 2.0 * yc))
+        let y = (f64::from(self.y) + row / f64::from(TILE_PX)) / n;
+        (std::f64::consts::PI * (1.0 - 2.0 * y))
             .sinh()
             .atan()
             .to_degrees()
@@ -137,15 +142,7 @@ impl Levels {
 pub fn render_levels(dem: &dyn DemSource, id: TileId, config: &Config) -> Option<Levels> {
     let s = config.style_for(id.z);
     let pad = s.buffer + (s.blur * 3.0).ceil() as u32 + 2;
-    let elevation = dem.window(id, pad)?;
-    let blurred = gaussian_blur(&elevation, s.blur);
-    let shade = hillshade(
-        &blurred,
-        pixel_size_m(id.z, id.center_lat()),
-        s.z_factor,
-        s.azimuth,
-        s.altitude,
-    );
+    let shade = shade_window(dem, id, &s, config.sea_level, pad)?;
     let dark = shade.map(|v| -v);
 
     let shadow: Vec<_> = s
@@ -192,6 +189,31 @@ pub fn render_levels(dem: &dyn DemSource, id: TileId, config: &Config) -> Option
         extent: s.extent,
         features,
     })
+}
+
+/// The shade of a tile and `pad` pixels around it, or `None` without data or land.
+fn shade_window(
+    dem: &dyn DemSource,
+    id: TileId,
+    s: &Style,
+    sea_level: Option<f32>,
+    pad: u32,
+) -> Option<Grid> {
+    let mut elevation = dem.window(id, pad)?;
+    if let Some(sea) = sea_level {
+        if elevation.data.iter().all(|&v| v <= sea) {
+            return None;
+        }
+        elevation.data.iter_mut().for_each(|v| *v = v.max(sea));
+    }
+    Some(hillshade(
+        &gaussian_blur(&elevation, s.blur),
+        // Per row, so shading also meets at tile edges at low zooms, where a tile spans many degrees.
+        |row| pixel_size_m(id.z, id.lat_at(row as f64 + 0.5 - f64::from(pad))),
+        s.z_factor,
+        s.azimuth,
+        s.altitude,
+    ))
 }
 
 /// Cleans rings in window pixels and turns them into tile coordinates.
@@ -348,7 +370,7 @@ mod tests {
                 pad,
             )
             .unwrap();
-        let shade = hillshade(&gaussian_blur(&g, s.blur), 30.0, 1.0, 315.0, 45.0);
+        let shade = hillshade(&gaussian_blur(&g, s.blur), |_| 30.0, 1.0, 315.0, 45.0);
         let area = |t: f32| -> i64 {
             prepare(contour(&shade.map(|v| -v), -t), &s, pad)
                 .iter()
@@ -371,5 +393,60 @@ mod tests {
             p.iter().find(|p| !p.holes.is_empty()).unwrap().exterior[0],
             [0, 0]
         );
+    }
+
+    #[test]
+    fn shading_meets_at_the_edge_between_latitudes() {
+        // At zoom 2 the tiles above and below this edge span 19 and 67 degrees of latitude.
+        struct Waves;
+        impl DemSource for Waves {
+            fn window(&self, t: TileId, pad: u32) -> Option<Grid> {
+                let n = (TILE_PX + 2 * pad) as usize;
+                let at = |t: u32, i: usize| f64::from(t * TILE_PX) + i as f64 - f64::from(pad);
+                Some(Grid::from_fn(n, n, |i, j| {
+                    let (x, y) = (at(t.x, i), at(t.y, j));
+                    (2000.0 + 2000.0 * (x / 9.0).sin() * (y / 7.0).cos()) as f32
+                }))
+            }
+        }
+        let s = Style {
+            z_factor: 20.0,
+            ..Style::default()
+        };
+        let shade = |y| shade_window(&Waves, TileId { z: 2, x: 1, y }, &s, Some(0.0), 20).unwrap();
+        let (north, south) = (shade(0), shade(1));
+        for j in 0..8 {
+            for i in 20..276 {
+                let (a, b) = (north.get(i, 268 + j), south.get(i, 12 + j));
+                assert!((a - b).abs() < 1e-4, "{i},{j}: {a} {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn sea_floor_is_not_shaded() {
+        /// The synthetic mountains, moved down by some metres.
+        struct Sunk(Synthetic, f32);
+        impl DemSource for Sunk {
+            fn window(&self, t: TileId, pad: u32) -> Option<Grid> {
+                Some(self.0.window(t, pad)?.map(|v| v - self.1))
+            }
+        }
+        let id = TileId {
+            z: 12,
+            x: 3502,
+            y: 1577,
+        };
+        let deep = Sunk(Synthetic::new(7), 10_000.0);
+        let cfg = Config::default();
+        let bathymetry = Config {
+            sea_level: None,
+            ..Config::default()
+        };
+        assert!(render_tile(&deep, id, &cfg).is_none());
+        let floor = render_tile(&deep, id, &bathymetry).unwrap();
+        // Half under water: a coast, with less to draw than the whole relief.
+        let coast = render_tile(&Sunk(Synthetic::new(7), 800.0), id, &cfg).unwrap();
+        assert!(coast.vertices < floor.vertices);
     }
 }
