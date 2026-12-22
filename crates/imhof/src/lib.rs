@@ -19,16 +19,20 @@ pub mod dem;
 pub mod geom;
 pub mod grid;
 pub mod mlt;
+mod mosaic;
 pub mod mvt;
 pub mod pmtiles;
+mod pmtiles_reader;
 pub mod shade;
 pub mod terrarium;
+pub mod terrarium_pmtiles;
 pub mod tile;
 
 pub use config::{Config, Encoding, Override, Style};
 pub use dem::{DemSource, Synthetic};
 pub use grid::Grid;
 pub use terrarium::TerrariumDir;
+pub use terrarium_pmtiles::TerrariumPmtiles;
 pub use tile::{
     render_levels, render_tile, render_tile_as, Levels, TileFormat, TileId, TileOutput, TILE_PX,
 };

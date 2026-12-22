@@ -6,6 +6,20 @@ All notable changes to imhof are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `--dem pmtiles:FILE[@MAXZOOM]` reads Terrarium WebP or PNG tiles of 256, 512 or more pixels from a PMTiles
+  archive, such as [Mapterhorn](https://mapterhorn.com)'s world. Low zooms come from the archive's own tiles.
+- `--attribution`: credit for the elevation data in the output's metadata.
+- Library: `TerrariumPmtiles`, `pmtiles::PmtilesReader` and `DemSource::failure`.
+
+### Changed
+- A DEM tile that cannot be read stops the build. It used to count as sea level.
+
+### Fixed
+- PMTiles output always credited the AWS Terrain Tiles, whatever the elevation source, and folder output
+  credited nobody. Both now carry the credit of a `pmtiles:` source or of `--attribution`; for a
+  `terrarium:` folder, pass it yourself.
+
 ## [0.4.0] - 2026-12-22
 
 ### Added

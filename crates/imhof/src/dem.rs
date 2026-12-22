@@ -8,6 +8,12 @@ pub trait DemSource: Send + Sync {
     /// Elevations in metres for `tile` plus `pad` pixels on every side: a grid of
     /// `(256 + 2 * pad)` pixels square, or `None` when the source has no data there.
     fn window(&self, tile: TileId, pad: u32) -> Option<Grid>;
+
+    /// What went wrong first while reading elevations. [`window`](Self::window) counts data it cannot
+    /// read as missing, so check this before trusting the tiles made so far.
+    fn failure(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// Procedural mountains, for demos and tests without downloading elevation data. Detail finer

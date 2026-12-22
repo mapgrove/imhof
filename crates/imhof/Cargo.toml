@@ -11,6 +11,7 @@ categories = ["science::geo", "graphics"]
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 png = "0.17"
+image-webp = "0.2"
 flate2 = "1"
 # The reference MapLibre Tile encoder. full-encoding brings the GL JS profile.
 mlt-core = { version = "0.29", default-features = false, features = ["full-encoding"] }
